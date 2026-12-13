@@ -105,6 +105,17 @@ class TestCollab(unittest.TestCase):
         self.fake_agy.chmod(0o755)
         self.record_file = self.base / "agy_record.json"
 
+        self._orig_sys_dirs = collab._SENSITIVE_SYS_DIRS
+        no_tmp = tuple(d for d in collab._SENSITIVE_SYS_DIRS if d != Path("/tmp"))
+        for p in (
+            patch.object(collab, "_PASSTHROUGH_ENV_PREFIXES", ("LC_", "FAKE_")),
+            patch.object(collab_ui.collab, "_PASSTHROUGH_ENV_PREFIXES", ("LC_", "FAKE_")),
+            patch.object(collab, "_SENSITIVE_SYS_DIRS", no_tmp),
+            patch.object(collab_ui.collab, "_SENSITIVE_SYS_DIRS", no_tmp),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
     def _write_ticket(self, filename: str, content: str) -> Path:
         cdir = collab.ensure_collab_dirs(self.proj)
         p = cdir / "requests" / filename
@@ -935,6 +946,85 @@ class TestCollab(unittest.TestCase):
         self.assertIn(".env", apr["warnings"])
         self.assertIn("id_rsa", apr["warnings"])
         self.assertNotIn(".env.example", apr["warnings"])
+
+    def test_fourth_review_fixes(self):
+        # S1 + S2: bwrap unshares pid/ipc/uts, masks /run (preserving resolv.conf dir if under /run), env allowlist strips secrets
+        collab.ensure_collab_dirs(self.proj)
+        prefix = collab.build_bwrap_prefix(self.proj, self.state, mode="work")
+        for flag in ("--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent"):
+            self.assertIn(flag, prefix)
+        run_idx = prefix.index("/run")
+        self.assertEqual(prefix[run_idx - 1], "--tmpfs")
+
+        with patch.dict(os.environ, {
+            "PATH": "/usr/bin",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
+            "GITHUB_TOKEN": "ghp_secret",
+            "AWS_SECRET_ACCESS_KEY": "aws_secret",
+            "TMUX": "/tmp/tmux-1000",
+        }, clear=True):
+            env = collab._build_agy_env(bwrap_active=True)
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertEqual(env["LANG"], "C.UTF-8")
+        self.assertEqual(env["LC_ALL"], "C.UTF-8")
+        self.assertEqual(env["TMPDIR"], "/tmp")
+        for leaked in ("DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "TMUX"):
+            self.assertNotIn(leaked, env)
+
+        # S3: resolved agy binary directory under $HOME is ro-bound into bwrap
+        fake_home = self.base / "fake_home"
+        fake_home.mkdir()
+        agy_install = fake_home / ".antigravity" / "bin"
+        agy_install.mkdir(parents=True)
+        agy_exe = agy_install / "agy"
+        agy_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+        with patch.object(Path, "home", return_value=fake_home), patch.object(collab.shutil, "which", return_value=str(agy_exe)):
+            pref_s3 = collab.build_bwrap_prefix(self.proj, self.state, mode="ask")
+        self.assertIn(str(agy_install.resolve()), pref_s3)
+
+        # S4: rg --pre and git log --output denied even in readonly modes
+        cfg_ask = json.loads(collab.build_agy_settings(self.proj, "ask"))
+        self.assertIn("command(rg --pre)", cfg_ask["permissions"]["deny"])
+        self.assertIn("command(git log --output)", cfg_ask["permissions"]["deny"])
+
+        # S6: .gitconfig and whole .cargo never mounted (only .cargo/bin)
+        (fake_home / ".gitconfig").write_text("[url \"https://tok@example.invalid\"]\n", encoding="utf-8")
+        (fake_home / ".cargo" / "bin").mkdir(parents=True)
+        (fake_home / ".cargo" / "credentials.toml").write_text("token='x'\n", encoding="utf-8")
+        with patch.object(Path, "home", return_value=fake_home):
+            pref_s6 = collab.build_bwrap_prefix(self.proj, self.state, mode="ask")
+        self.assertNotIn(str((fake_home / ".gitconfig").resolve()), pref_s6)
+        self.assertNotIn(str((fake_home / ".cargo").resolve()), pref_s6)
+        self.assertIn(str((fake_home / ".cargo" / "bin").resolve()), pref_s6)
+
+        # S7: default _SENSITIVE_SYS_DIRS blocks /tmp and subdirs; other user's home dir blocked
+        with patch.object(collab, "_SENSITIVE_SYS_DIRS", self._orig_sys_dirs):
+            with self.assertRaises(ValueError):
+                collab.validate_allow_read_path("/tmp", workspace_root=self.root)
+            with self.assertRaises(ValueError):
+                collab.validate_allow_read_path(str(self.base), workspace_root=self.root)
+        other_user = self.base / "other_user"
+        other_user.mkdir()
+        with patch.object(Path, "home", return_value=fake_home):
+            with self.assertRaises(ValueError):
+                collab.validate_allow_read_path(str(other_user), workspace_root=self.root)
+
+        # S8: work prompt informs agy that .git/ is read-only
+        prompt_w = collab.build_worker_prompt({"id": "w1", "from": "gemini", "mode": "work", "body": "do work"}, self.proj)
+        self.assertIn(".git/", prompt_w)
+        self.assertIn("git commit", prompt_w)
+
+        # S9: _workspace_snapshot skips hashing files > _FAST_HASH_MAX_BYTES while still detecting changes
+        asset = self.proj / "big_asset.bin"
+        asset.write_bytes(b"A" * 64)
+        with patch.object(collab, "_FAST_HASH_MAX_BYTES", 16), patch.object(collab, "_file_fingerprint", side_effect=AssertionError("should not hash big asset")):
+            s1 = collab._workspace_snapshot(self.proj)
+            asset.write_bytes(b"B" * 128)
+            s2 = collab._workspace_snapshot(self.proj, prev=s1)
+        self.assertEqual(collab._diff_git_snapshots(s1, s2), ["M big_asset.bin"])
 
 
 if __name__ == "__main__":

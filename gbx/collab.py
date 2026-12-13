@@ -43,25 +43,34 @@ WORK_CMDS = (
     "mkdir", "cp", "mv", "diff", "head", "tail", "wc",
 )
 DENY_CMDS = (
-    "git push", "git config", "sudo", "rm -rf", "docker", "systemctl", "curl", "wget",
+    "git push", "git config", "git log --output", "rg --pre",
+    "sudo", "rm -rf", "docker", "systemctl", "curl", "wget",
     "tmux kill-server", "tmux kill-session", "tmux new-session", "tmux new", "tmux send-keys",
 )
 _SENSITIVE_SYS_DIRS = (
     Path("/etc"), Path("/proc"), Path("/sys"), Path("/dev"), Path("/var"),
-    Path("/usr"), Path("/root"), Path("/boot"), Path("/run"),
+    Path("/usr"), Path("/root"), Path("/boot"), Path("/run"), Path("/tmp"),
     Path("/bin"), Path("/sbin"), Path("/lib"), Path("/lib64"),
 )
 _BLOCKED_HOME_TOP_DIRS = frozenset({"snap", "Library", "AppData"})
 _BWRAP_RO_HOME_SUBDIRS = (
     ".local/bin", ".local/lib", ".local/pipx", ".nvm", ".fnm", ".volta",
-    ".bun", ".cargo", ".rustup", ".pyenv", ".rbenv", ".sdkman", ".asdf",
-    ".mise", ".gitconfig",
+    ".bun", ".cargo/bin", ".rustup", ".pyenv", ".rbenv", ".sdkman", ".asdf",
+    ".mise",
 )
+_SAFE_ENV_KEYS = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "SHELL", "TZ",
+    "COLORTERM", "NO_COLOR", "EDITOR", "VISUAL",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+})
+_PASSTHROUGH_ENV_PREFIXES = ("LC_",)
 _SNAPSHOT_SKIP_DIRS = frozenset({
     ".git", ".collab", "node_modules", ".venv", "venv", "__pycache__",
     ".pytest_cache", ".mypy_cache", "dist", "build", ".next", ".cache",
 })
 _SNAPSHOT_MAX_FILES = 20000
+_FAST_HASH_MAX_BYTES = 256 * 1024
 _SECRET_EXACT = frozenset({
     "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
     ".npmrc", ".netrc", ".pypirc", ".git-credentials",
@@ -224,6 +233,9 @@ def validate_allow_read_path(raw: str, *, workspace_root: Path | None = None) ->
     home_res = Path.home().resolve()
     if res == Path("/") or res == home_res or home_res.is_relative_to(res):
         raise ValueError(f"不允許開放過寬或包含家目錄的目錄: {res}")
+    home_parent = home_res.parent
+    if home_parent != Path("/") and res.is_relative_to(home_parent) and not res.is_relative_to(home_res):
+        raise ValueError(f"不允許開放其他使用者的家目錄: {res}")
     ws_res = (ROOT if workspace_root is None else workspace_root).resolve()
     if res == ws_res or ws_res.is_relative_to(res):
         raise ValueError(f"不允許開放工作區根目錄或其上層: {res}")
@@ -516,7 +528,10 @@ def probe_bwrap() -> bool:
         return False
     try:
         res = subprocess.run(
-            ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--", "true"],
+            [
+                "bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--", "true",
+            ],
             capture_output=True, timeout=2, check=False,
         )
         ok = res.returncode == 0
@@ -534,6 +549,19 @@ def isolation_status(*, allow_unsandboxed_work: bool = False) -> dict:
     }
 
 
+def _build_agy_env(*, bwrap_active: bool) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _SAFE_ENV_KEYS or any(k.startswith(p) for p in _PASSTHROUGH_ENV_PREFIXES):
+            env[k] = v
+    if bwrap_active:
+        env["TMPDIR"] = "/tmp"
+        env["XDG_CACHE_HOME"] = "/tmp/.cache"
+        env["NPM_CONFIG_CACHE"] = "/tmp/.npm"
+        env["PIP_CACHE_DIR"] = "/tmp/.pip"
+    return env
+
+
 def build_bwrap_prefix(
     proj_dir: Path,
     state_dir: Path | None = None,
@@ -546,23 +574,40 @@ def build_bwrap_prefix(
     home_res = Path.home().resolve()
     proj_res = proj_dir.resolve()
     prefix = [
-        "bwrap", "--die-with-parent",
+        "bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
         "--ro-bind", "/", "/",
         "--dev", "/dev",
         "--proc", "/proc",
         "--tmpfs", "/tmp",
+        "--tmpfs", "/run",
         "--tmpfs", str(home_res),
     ]
+    try:
+        resolv_target = Path("/etc/resolv.conf").resolve()
+        if resolv_target.is_file() and resolv_target.is_relative_to(Path("/run")):
+            resolv_dir = resolv_target.parent
+            prefix.extend(["--ro-bind", str(resolv_dir), str(resolv_dir)])
+    except OSError:
+        pass
+
+    mounted_ro: set[Path] = set()
     for sub in _BWRAP_RO_HOME_SUBDIRS:
         target = home_res / sub
         if target.exists() and not target.is_symlink():
-            prefix.extend(["--ro-bind", str(target), str(target)])
-    if agy_bin:
-        agy_p = Path(agy_bin).expanduser()
-        if agy_p.exists() and not agy_p.is_symlink():
-            agy_res = agy_p.resolve()
-            if agy_res.is_relative_to(home_res):
-                prefix.extend(["--ro-bind", str(agy_res), str(agy_res)])
+            res_t = target.resolve()
+            prefix.extend(["--ro-bind", str(res_t), str(res_t)])
+            mounted_ro.add(res_t)
+
+    exe_raw = agy_bin or shutil.which("agy")
+    if exe_raw:
+        exe_p = Path(exe_raw).expanduser()
+        if exe_p.exists():
+            exe_res = exe_p.resolve()
+            if exe_res.is_relative_to(home_res):
+                bind_target = exe_res.parent if exe_res.parent != home_res else exe_res
+                if not any(bind_target == m or bind_target.is_relative_to(m) for m in mounted_ro):
+                    prefix.extend(["--ro-bind", str(bind_target), str(bind_target)])
+                    mounted_ro.add(bind_target)
 
     cli_dir = home_res / ".gemini" / "antigravity-cli"
     if cli_dir.is_dir() and not cli_dir.is_symlink():
@@ -611,6 +656,7 @@ def build_worker_prompt(ticket: dict, proj_dir: Path, *, read_dirs: list[Path] |
     else:
         mode_rule = (
             "目前為工作模式（work），只能修改本專案目錄內的檔案（不可直接修改 .collab/）；"
+            "注意：.git/ 為唯讀保護，請勿執行 git add 或 git commit，變更留待使用者自行提交；"
             "完成後請跑相關測試或檢查，並在回覆中附上進度與驗證結果摘要。"
         )
     nonce = secrets.token_hex(8)
@@ -1023,16 +1069,45 @@ def _file_fingerprint(full: Path) -> bytes:
         return b"ERR"
 
 
-def _workspace_snapshot(proj_dir: Path) -> dict[str, bytes]:
+_TRUNCATED_KEY = "\0truncated"
+
+
+def _workspace_snapshot(
+    proj_dir: Path,
+    prev: dict[str, tuple[int, int, bytes]] | None = None,
+) -> dict[str, tuple[int, int, bytes]]:
     base = proj_dir.resolve()
-    snap: dict[str, bytes] = {}
+    snap: dict[str, tuple[int, int, bytes]] = {}
+    now = time.time()
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = [d for d in sorted(dirnames) if d not in _SNAPSHOT_SKIP_DIRS]
         for fn in sorted(filenames):
             full = Path(dirpath) / fn
             rel = full.relative_to(base).as_posix()
-            snap[rel] = _file_fingerprint(full)
+            try:
+                st = full.lstat()
+            except OSError:
+                snap[rel] = (-2, 0, b"ERR")
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                snap[rel] = (-1, st.st_mtime_ns, _file_fingerprint(full))
+            elif not stat.S_ISREG(st.st_mode):
+                snap[rel] = (-3, st.st_mtime_ns, b"")
+            elif st.st_size > _FAST_HASH_MAX_BYTES:
+                snap[rel] = (st.st_size, st.st_mtime_ns, b"")
+            else:
+                prev_entry = prev.get(rel) if prev else None
+                if (
+                    prev_entry is not None
+                    and prev_entry[0] == st.st_size
+                    and prev_entry[1] == st.st_mtime_ns
+                    and (now - st.st_mtime) > 2.0
+                ):
+                    snap[rel] = prev_entry
+                else:
+                    snap[rel] = (st.st_size, st.st_mtime_ns, _file_fingerprint(full))
             if len(snap) >= _SNAPSHOT_MAX_FILES:
+                snap[_TRUNCATED_KEY] = (0, 0, b"")
                 return snap
     return snap
 
@@ -1041,28 +1116,33 @@ _git_status_snapshot = _workspace_snapshot
 
 
 def _diff_git_snapshots(
-    pre: dict[str, bytes] | None,
-    post: dict[str, bytes] | None,
+    pre: dict[str, tuple[int, int, bytes]] | None,
+    post: dict[str, tuple[int, int, bytes]] | None,
 ) -> list[str]:
     if post is None:
         return []
+    truncated = _TRUNCATED_KEY in post or (pre is not None and _TRUNCATED_KEY in pre)
     if pre is None:
-        return [f"A {k}" for k in sorted(post)]
+        return [f"A {k}" for k in sorted(post) if k != _TRUNCATED_KEY]
     changed: list[str] = []
     for k, val in sorted(post.items()):
+        if k == _TRUNCATED_KEY:
+            continue
         if k not in pre:
-            changed.append(f"A {k}")
+            if not truncated:
+                changed.append(f"A {k}")
         elif pre[k] != val:
             changed.append(f"M {k}")
-    for k in sorted(pre):
-        if k not in post:
-            changed.append(f"D {k}")
+    if not truncated:
+        for k in sorted(pre):
+            if k != _TRUNCATED_KEY and k not in post:
+                changed.append(f"D {k}")
     return changed
 
 
 def list_changed_files(proj_dir: Path) -> list[str]:
     snap = _workspace_snapshot(proj_dir)
-    return [f"A {k}" for k in sorted(snap)]
+    return [f"A {k}" for k in sorted(snap) if k != _TRUNCATED_KEY]
 
 
 def claim_ticket(status_path: Path, initial: dict) -> bool:
@@ -1245,7 +1325,6 @@ def _exec_agy_stream(
     running_state: dict,
     state_dir: Path | None,
     use_bwrap: bool | None = None,
-    allow_unsandboxed_work: bool = False,
 ) -> dict:
     settings_json = build_agy_settings(
         proj_dir, mode, read_dirs=read_dirs, extra_cmds=extra_cmds, conversation_id=resume_cid,
@@ -1268,11 +1347,7 @@ def _exec_agy_stream(
         cmd = build_bwrap_prefix(
             proj_dir, state_dir, mode=mode, read_dirs=read_dirs, agy_bin=agy_bin,
         ) + cmd
-    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
-    if bwrap_active:
-        env["XDG_CACHE_HOME"] = "/tmp/.cache"
-        env["NPM_CONFIG_CACHE"] = "/tmp/.npm"
-        env["PIP_CACHE_DIR"] = "/tmp/.pip"
+    env = _build_agy_env(bwrap_active=bwrap_active)
 
     proc = subprocess.Popen(
         cmd,
@@ -1432,25 +1507,7 @@ def _exec_agy_stream(
         and steps_count == base_steps
         and ("bwrap:" in stderr_text or "namespace" in stderr_text or "Operation not permitted" in stderr_text)
     ):
-        _BWRAP_CACHE["ok"] = False
-        if mode == "work" and not allow_unsandboxed_work:
-            return {
-                "rc": rc,
-                "timed_out": timed_out,
-                "cid": cid,
-                "last_result": last_result,
-                "step_denied": step_denied,
-                "steps_count": steps_count,
-                "last_step": last_step,
-                "stderr": f"bwrap 路徑隔離啟動失敗，預設拒絕對 work 降級執行: {stderr_text}",
-            }
-        return _exec_agy_stream(
-            proj_dir=proj_dir, collab_dir=collab_dir, tid=tid, mode=mode,
-            prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
-            timeout_sec=timeout_sec, resume_cid=resume_cid, model=model,
-            agy_bin=agy_bin, status_path=status_path, running_state=running_state,
-            state_dir=state_dir, use_bwrap=False, allow_unsandboxed_work=allow_unsandboxed_work,
-        )
+        stderr_text = f"bwrap 路徑隔離啟動失敗（不自動降級，請檢查主機 bwrap 設定）: {stderr_text}"
 
     return {
         "rc": rc,
@@ -1604,10 +1661,10 @@ def process_ticket(
             prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
             timeout_sec=timeout_sec, resume_cid=resume_cid, model=model,
             agy_bin=agy_bin, status_path=status_path, running_state=running_state,
-            state_dir=state_dir, allow_unsandboxed_work=allow_unsandboxed_work,
+            state_dir=state_dir,
         )
         if resume_cid and not run_res["timed_out"] and run_res["rc"] != 0 and run_res["last_result"] is None:
-            mid_snap = _git_status_snapshot(proj_dir)
+            mid_snap = _git_status_snapshot(proj_dir, prev=pre_snap)
             if run_res["steps_count"] == 0 and not _diff_git_snapshots(pre_snap, mid_snap):
                 clear_project_session(proj_dir)
                 (collab_dir / "logs" / f"{tid}.jsonl").unlink(missing_ok=True)
@@ -1621,7 +1678,7 @@ def process_ticket(
                     prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
                     timeout_sec=timeout_sec, resume_cid=None, model=model,
                     agy_bin=agy_bin, status_path=status_path, running_state=running_state,
-                    state_dir=state_dir, allow_unsandboxed_work=allow_unsandboxed_work,
+                    state_dir=state_dir,
                 )
     except OSError as exc:
         msg = f"無法啟動 agy: {exc}"
@@ -1666,7 +1723,7 @@ def process_ticket(
         state = "failed"
         next_action = "retry"
 
-    post_snap = _git_status_snapshot(proj_dir)
+    post_snap = _git_status_snapshot(proj_dir, prev=pre_snap)
     changed = _diff_git_snapshots(pre_snap, post_snap)
     body = response or run_res["stderr"] or f"status={res_status}, rc={rc}"
     summary = "" if state == "done" else f"status={res_status}, rc={rc}, denied={len(denied)}"
