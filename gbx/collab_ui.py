@@ -30,9 +30,10 @@ class CollabHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address, handler_cls, *, root: Path, state_dir: Path):
+    def __init__(self, server_address, handler_cls, *, root: Path, state_dir: Path, browse_base: Path | None = None):
         self.root = root
         self.state_dir = state_dir
+        self.browse_base = browse_base
         super().__init__(server_address, handler_cls)
 
 
@@ -81,6 +82,7 @@ def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
         "port": port,
         "root": str(root),
         "config": cfg,
+        "approvals": collab.load_approvals(state_dir),
         "projects": projects,
     }
 
@@ -221,6 +223,22 @@ class CollabUIHandler(BaseHTTPRequestHandler):
                 "steps": _read_steps(cdir, tid),
             }, origin=origin or None)
             return
+        if path == "/api/browse":
+            qs = parse_qs(parsed.query)
+            proj_name = (qs.get("project") or [""])[0]
+            try:
+                collab.safe_project_dir(proj_name, root=self.server.root)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)}, origin=origin or None)
+                return
+            dirs = collab.list_browsable_dirs(
+                proj_name,
+                root=self.server.root,
+                state_dir=self.server.state_dir,
+                base_dir=self.server.browse_base,
+            )
+            self._send_json(200, {"project": proj_name, "dirs": dirs}, origin=origin or None)
+            return
         if path == "/api/stream":
             self._handle_sse(origin=origin or None)
             return
@@ -332,6 +350,61 @@ class CollabUIHandler(BaseHTTPRequestHandler):
                 )
             self._send_json(200, {"ok": True, "id": tid, "gemini_prompt": gemini_prompt}, origin=origin or None)
             return
+        if path == "/api/approve":
+            approval_id = str(body.get("id") or "")
+            action = str(body.get("action") or "")
+            retry = bool(body.get("retry", False))
+            try:
+                res = collab.resolve_approval(
+                    approval_id,
+                    action=action,
+                    retry=retry,
+                    root=self.server.root,
+                    state_dir=sdir,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)}, origin=origin or None)
+                return
+            self._send_json(200, res, origin=origin or None)
+            return
+        if path == "/api/read-dirs":
+            proj_name = str(body.get("project") or "")
+            action = str(body.get("action") or "")
+            raw_path = str(body.get("path") or "")
+            try:
+                collab.safe_project_dir(proj_name, root=self.server.root)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)}, origin=origin or None)
+                return
+            if action not in ("add", "remove"):
+                self._send_json(400, {"error": "action 必須是 add 或 remove"}, origin=origin or None)
+                return
+            cfg = collab.load_config(sdir)
+            if action == "add":
+                try:
+                    valid = str(collab.validate_allow_read_path(raw_path))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)}, origin=origin or None)
+                    return
+                plist = cfg["project_read_dirs"].setdefault(proj_name, [])
+                if valid not in plist:
+                    plist.append(valid)
+            else:
+                targets = {raw_path}
+                try:
+                    targets.add(str(collab.Path(raw_path).expanduser().resolve()))
+                except OSError:
+                    pass
+                plist = cfg["project_read_dirs"].get(proj_name, [])
+                cfg["project_read_dirs"][proj_name] = [x for x in plist if x not in targets]
+                if not cfg["project_read_dirs"][proj_name]:
+                    cfg["project_read_dirs"].pop(proj_name, None)
+                cfg["read_dirs"] = [x for x in cfg["read_dirs"] if x not in targets]
+            collab.save_config(cfg, sdir)
+            collab.append_stream(sdir, {"event": "config_updated", "project": proj_name})
+            eff = [str(p) for p in collab.effective_read_dirs(proj_name, cfg)]
+            self._send_json(200, {"ok": True, "read_dirs": eff}, origin=origin or None)
+            return
         self._send_json(404, {"error": "not found"}, origin=origin or None)
 
 
@@ -339,10 +412,11 @@ def start_server(
     root: Path | None = None,
     state_dir: Path | None = None,
     port: int = collab.DEFAULT_UI_PORT,
+    browse_base: Path | None = None,
 ) -> tuple[CollabHTTPServer, threading.Thread]:
     base = collab.ROOT if root is None else root
     sdir = collab.STATE if state_dir is None else state_dir
-    httpd = CollabHTTPServer(("127.0.0.1", port), CollabUIHandler, root=base, state_dir=sdir)
+    httpd = CollabHTTPServer(("127.0.0.1", port), CollabUIHandler, root=base, state_dir=sdir, browse_base=browse_base)
     thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
     thread.start()
     return httpd, thread

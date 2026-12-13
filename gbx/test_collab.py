@@ -46,6 +46,15 @@ elif scenario == "denied_step":
     print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "tool_info": {"name": "run_command", "parameters": {"CommandLine": "sudo id"}, "error": {"message": "Permission denied for command(sudo)"}}}}))
     print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "step blocked", "denied_actions": []}}))
     sys.exit(0)
+elif scenario == "denied_read":
+    target_path = os.environ.get("FAKE_DENIED_PATH", "/tmp/missing")
+    print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "tool_info": {"name": "read_file", "parameters": {"Path": target_path}, "error": {"message": f"Permission denied for read_file({target_path})"}}}}))
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "need read", "denied_actions": []}}))
+    sys.exit(0)
+elif scenario == "request_read_reply":
+    req_line = os.environ.get("FAKE_REQ_READ", "")
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": f"請協助開放目錄\\nREQUEST_READ: {req_line}\\n謝謝", "denied_actions": []}}))
+    sys.exit(0)
 elif scenario == "fail_exit":
     print("boom", file=sys.stderr)
     sys.exit(2)
@@ -360,6 +369,130 @@ class TestCollab(unittest.TestCase):
             sub_res = json.loads(resp.read().decode("utf-8"))
         self.assertTrue(sub_res["ok"])
         self.assertIn("/workspace/demo/.collab/requests/", sub_res["gemini_prompt"])
+
+    def test_stream_dedup_and_approval_sources(self):
+        self.assertIsNone(collab.summarize_step_update({"step_index": 0, "step_type": "user_input", "state": "DONE"}))
+        self.assertIsNone(collab.summarize_step_update({"step_index": 1, "step_type": "agent_response", "state": "ACTIVE"}))
+        done_resp = collab.summarize_step_update({"step_index": 1, "step_type": "agent_response", "state": "DONE"})
+        self.assertIsNotNone(done_resp)
+        self.assertEqual(done_resp["step_type"], "agent_response")
+
+        ref_denied = self.base / "legacy-game"
+        ref_reply = self.base / "design-notes"
+        ref_fm = self.base / "fm-ref"
+        for d in (ref_denied, ref_reply, ref_fm):
+            d.mkdir()
+        denied_file = ref_denied / "main.ts"
+        denied_file.write_text("// hi\n", encoding="utf-8")
+
+        self._write_ticket("apr-denied.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nread legacy\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "denied_read", "FAKE_DENIED_PATH": str(denied_file)}):
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+
+        self._write_ticket("apr-reply.md", f"---\nfrom: gemini\nto: agy\nmode: ask\nrequest_read: {ref_fm}\n---\nread notes\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "request_read_reply", "FAKE_REQ_READ": f"{ref_reply}, ~/.ssh"}):
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+
+        approvals = collab.load_approvals(self.state)
+        targets = {a["target"] for a in approvals}
+        self.assertEqual(targets, {str(ref_denied.resolve()), str(ref_reply.resolve()), str(ref_fm.resolve())})
+        self.assertFalse(any(".ssh" in t for t in targets))
+
+    def test_approve_retry_and_browse_read_dirs_api(self):
+        ref_dir = self.base / "legacy-roguelite"
+        ref_dir.mkdir()
+        other_dir = self.base / "other-notes"
+        other_dir.mkdir()
+        sample_file = ref_dir / "engine.ts"
+        sample_file.write_text("export {};\n", encoding="utf-8")
+
+        self._write_ticket("retry-1.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nread engine\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "denied_read", "FAKE_DENIED_PATH": str(sample_file)}):
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+        self.assertEqual(json.loads((self.proj / ".collab/status/retry-1.json").read_text())["state"], "denied")
+
+        approvals = collab.load_approvals(self.state)
+        self.assertEqual(len(approvals), 1)
+        apr_id = approvals[0]["id"]
+
+        httpd, _ = collab_ui.start_server(root=self.root, state_dir=self.state, port=0, browse_base=self.base)
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        port = httpd.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        ext_origin = "chrome-extension://testext"
+
+        # Untrusted Origin rejected on new endpoints too
+        evil_browse = urllib.request.Request(f"{base_url}/api/browse?project=demo", headers={"Origin": "https://evil.example"})
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(evil_browse)
+        self.assertEqual(ctx.exception.code, 403)
+
+        # Browse dirs returns non-workspace directories
+        browse_req = urllib.request.Request(f"{base_url}/api/browse?project=demo", headers={"Origin": ext_origin})
+        with urllib.request.urlopen(browse_req) as resp:
+            browse_data = json.loads(resp.read().decode("utf-8"))
+        browsed_names = {d["name"] for d in browse_data["dirs"]}
+        self.assertIn("legacy-roguelite", browsed_names)
+        self.assertIn("other-notes", browsed_names)
+        self.assertNotIn("workspace", browsed_names)
+
+        # Approve with retry=True enables dir and clears status/<id>.json for re-run
+        apr_req = urllib.request.Request(
+            f"{base_url}/api/approve",
+            data=json.dumps({"id": apr_id, "action": "approve", "retry": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": ext_origin},
+            method="POST",
+        )
+        with urllib.request.urlopen(apr_req) as resp:
+            apr_res = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(apr_res["ok"])
+        self.assertTrue(apr_res["retried"])
+        self.assertFalse((self.proj / ".collab/status/retry-1.json").exists())
+        self.assertIn(str(ref_dir.resolve()), collab.load_config(self.state)["project_read_dirs"]["demo"])
+
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "success"}):
+            self.assertEqual(collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy)), 1)
+        self.assertEqual(json.loads((self.proj / ".collab/status/retry-1.json").read_text())["state"], "done")
+
+        # Sensitive path via /api/read-dirs must return 400
+        bad_rd = urllib.request.Request(
+            f"{base_url}/api/read-dirs",
+            data=json.dumps({"project": "demo", "action": "add", "path": str(Path.home() / ".ssh")}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": ext_origin},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx2:
+            urllib.request.urlopen(bad_rd)
+        self.assertEqual(ctx2.exception.code, 400)
+
+        # Add & remove via /api/read-dirs
+        for act, present in (("add", True), ("remove", False)):
+            rd_req = urllib.request.Request(
+                f"{base_url}/api/read-dirs",
+                data=json.dumps({"project": "demo", "action": act, "path": str(other_dir)}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": ext_origin},
+                method="POST",
+            )
+            with urllib.request.urlopen(rd_req) as resp:
+                rd_res = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(str(other_dir.resolve()) in rd_res["read_dirs"], present)
+
+        # Deny removes pending item without updating config
+        enq = collab.enqueue_approval(
+            project="demo", ticket_id="t-x", kind="read_dir",
+            target=str(other_dir), reason="test", proj_dir=self.proj, state_dir=self.state,
+        )
+        self.assertIsNotNone(enq)
+        deny_req = urllib.request.Request(
+            f"{base_url}/api/approve",
+            data=json.dumps({"id": enq["id"], "action": "deny", "retry": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": ext_origin},
+            method="POST",
+        )
+        with urllib.request.urlopen(deny_req) as resp:
+            self.assertEqual(json.loads(resp.read().decode("utf-8"))["action"], "deny")
+        self.assertEqual(collab.load_approvals(self.state), [])
+        self.assertNotIn(str(other_dir.resolve()), collab.load_config(self.state)["project_read_dirs"]["demo"])
 
 
 if __name__ == "__main__":

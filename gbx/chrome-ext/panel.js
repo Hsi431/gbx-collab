@@ -10,6 +10,9 @@
   let detailData = null;
   let activeTab = "response";
   let liveSteps = [];
+  let browseDirs = [];
+  let seenApprovalIds = new Set();
+  let approvalsInitialized = false;
   let es = null;
   let toastTimer = null;
 
@@ -27,6 +30,175 @@
       showToast(label || "已複製");
     } catch {
       showToast("剪貼簿權限受限，請手動複製");
+    }
+  }
+
+  function updateBadge(count) {
+    if (typeof chrome === "undefined" || !chrome.action || !chrome.action.setBadgeText) return;
+    chrome.action.setBadgeText({ text: count > 0 ? String(count) : "" }).catch(() => {});
+    if (count > 0 && chrome.action.setBadgeBackgroundColor) {
+      chrome.action.setBadgeBackgroundColor({ color: "#e37400" }).catch(() => {});
+    }
+  }
+
+  function notifyApproval(item) {
+    if (typeof chrome === "undefined" || !chrome.notifications || !chrome.notifications.create) return;
+    chrome.notifications.create(`apr-${item.id}`, {
+      type: "basic",
+      title: `AGY 請求唯讀權限（${item.project}）`,
+      message: `${item.target}\n${item.reason || "請在側邊欄核准或拒絕"}`,
+    }).catch(() => {});
+  }
+
+  function renderApprovals() {
+    const card = el("approvalsCard");
+    const list = el("approvalsList");
+    const items = (stateData && stateData.approvals) || [];
+    updateBadge(items.length);
+
+    const currentIds = new Set(items.map((x) => x.id));
+    if (approvalsInitialized) {
+      for (const item of items) {
+        if (!seenApprovalIds.has(item.id)) notifyApproval(item);
+      }
+    }
+    seenApprovalIds = currentIds;
+    approvalsInitialized = true;
+
+    if (!items.length) {
+      card.classList.add("hidden");
+      list.textContent = "";
+      return;
+    }
+
+    card.classList.remove("hidden");
+    el("approvalsCount").textContent = String(items.length);
+    list.textContent = "";
+    for (const item of items) {
+      const row = document.createElement("div");
+      row.className = "approval-item";
+
+      const meta = document.createElement("div");
+      meta.className = "approval-meta mono";
+      const projSpan = document.createElement("span");
+      projSpan.textContent = item.project || "-";
+      const tidSpan = document.createElement("span");
+      tidSpan.textContent = item.ticket_id || "-";
+      meta.append(projSpan, tidSpan);
+
+      const target = document.createElement("div");
+      target.className = "approval-target mono";
+      target.textContent = item.target || "";
+
+      const reason = document.createElement("div");
+      reason.className = "approval-reason";
+      reason.textContent = item.reason || "請求唯讀外部目錄";
+
+      const actions = document.createElement("div");
+      actions.className = "approval-actions";
+
+      const btnRetry = document.createElement("button");
+      btnRetry.type = "button";
+      btnRetry.className = "btn btn-xs btn-amber";
+      btnRetry.textContent = "開放並重跑";
+      btnRetry.addEventListener("click", () => handleApproval(item.id, "approve", true));
+
+      const btnAllow = document.createElement("button");
+      btnAllow.type = "button";
+      btnAllow.className = "btn btn-xs btn-primary";
+      btnAllow.textContent = "僅開放";
+      btnAllow.addEventListener("click", () => handleApproval(item.id, "approve", false));
+
+      const btnDeny = document.createElement("button");
+      btnDeny.type = "button";
+      btnDeny.className = "btn btn-xs btn-danger-ghost";
+      btnDeny.textContent = "拒絕";
+      btnDeny.addEventListener("click", () => handleApproval(item.id, "deny", false));
+
+      actions.append(btnRetry, btnAllow, btnDeny);
+      row.append(meta, target, reason, actions);
+      list.appendChild(row);
+    }
+  }
+
+  async function handleApproval(id, action, retry) {
+    const res = await fetch(`${API}/api/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, action, retry }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(data.error || "處理核准失敗");
+      return;
+    }
+    showToast(action === "approve" ? (retry ? "已開放並排入重跑" : "已開放唯讀權限") : "已拒絕請求");
+    await refreshState();
+    if (el("dirPickerBox").open) await loadBrowseDirs();
+  }
+
+  async function toggleReadDir(projName, dirPath, add) {
+    const res = await fetch(`${API}/api/read-dirs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: projName, action: add ? "add" : "remove", path: dirPath }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(data.error || "更新目錄失敗");
+      return;
+    }
+    showToast(add ? "已開放唯讀目錄" : "已移除唯讀目錄");
+    await refreshState();
+    if (el("dirPickerBox").open) await loadBrowseDirs();
+  }
+
+  function renderDirPicker() {
+    const list = el("dirPickerList");
+    const proj = getProject();
+    const filter = (el("dirFilterInput").value || "").trim().toLowerCase();
+    list.textContent = "";
+    const filtered = browseDirs.filter((d) => !filter || d.name.toLowerCase().includes(filter) || d.path.toLowerCase().includes(filter));
+    if (!filtered.length) {
+      const hint = document.createElement("div");
+      hint.className = "empty-hint";
+      hint.textContent = browseDirs.length ? "沒有符合篩選的資料夾" : "無可勾選資料夾";
+      list.appendChild(hint);
+      return;
+    }
+    for (const d of filtered) {
+      const label = document.createElement("label");
+      label.className = "dir-row";
+      const left = document.createElement("span");
+      left.className = "dir-row-left";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = !!d.enabled;
+      cb.addEventListener("change", () => proj && toggleReadDir(proj.name, d.path, cb.checked));
+      const name = document.createElement("span");
+      name.className = "dir-name mono";
+      name.textContent = d.name;
+      name.title = d.path;
+      left.append(cb, name);
+      const stateTag = document.createElement("span");
+      stateTag.className = "muted mono";
+      stateTag.textContent = d.enabled ? "已開放" : "";
+      label.append(left, stateTag);
+      list.appendChild(label);
+    }
+  }
+
+  async function loadBrowseDirs() {
+    const proj = getProject();
+    if (!proj) return;
+    try {
+      const res = await fetch(`${API}/api/browse?project=${encodeURIComponent(proj.name)}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      browseDirs = data.dirs || [];
+      renderDirPicker();
+    } catch {
+      // handled by offline banner
     }
   }
 
@@ -128,6 +300,7 @@
     if (!stateData) return;
     el("offlineBanner").classList.add("hidden");
     el("connDot").className = "dot dot-on";
+    renderApprovals();
 
     const pauseBtn = el("pauseBtn");
     pauseBtn.textContent = stateData.paused ? "恢復接單" : "暫停";
@@ -211,12 +384,22 @@
     if (proj.read_dirs && proj.read_dirs.length) {
       for (const dir of proj.read_dirs) {
         const b = document.createElement("span");
-        b.className = "badge";
-        b.textContent = dir;
+        b.className = "badge badge-removable";
+        const txt = document.createElement("span");
+        txt.className = "badge-text";
+        txt.textContent = dir;
+        txt.title = dir;
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "badge-x";
+        rm.title = "移除唯讀權限";
+        rm.textContent = "×";
+        rm.addEventListener("click", () => toggleReadDir(proj.name, dir, false));
+        b.append(txt, rm);
         rlist.appendChild(b);
       }
     } else {
-      rlist.textContent = "尚未設定（可在主機執行 gbx collab allow-read <目錄>）";
+      rlist.textContent = "尚未設定（點下方勾選資料夾即可開放）";
     }
 
     renderSteps(liveSteps);
@@ -253,8 +436,9 @@
           liveSteps = [];
           selectedTicketId = ev.id || "";
         }
-        if (["ticket_claimed", "agy_init", "ticket_done", "ticket_rejected", "daemon_state"].includes(ev.event)) {
+        if (["ticket_claimed", "agy_init", "ticket_done", "ticket_rejected", "daemon_state", "approval_needed", "approval_resolved", "config_updated"].includes(ev.event)) {
           refreshState();
+          if (ev.event === "config_updated" && el("dirPickerBox").open) loadBrowseDirs();
           if (ev.event === "ticket_done" && ev.project === currentProject && ev.id) {
             selectTicket(ev.project, ev.id);
           }
@@ -275,7 +459,14 @@
     liveSteps = [];
     renderState();
     renderDetail();
+    if (el("dirPickerBox").open) loadBrowseDirs();
   });
+
+  el("dirPickerBox").addEventListener("toggle", () => {
+    if (el("dirPickerBox").open) loadBrowseDirs();
+  });
+
+  el("dirFilterInput").addEventListener("input", renderDirPicker);
 
   el("pauseBtn").addEventListener("click", async () => {
     if (!stateData) return;

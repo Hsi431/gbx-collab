@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import stat
 import subprocess
@@ -350,6 +351,9 @@ def parse_ticket(path: Path) -> dict:
     if session not in VALID_SESSIONS:
         raise ValueError("session 必須是 continue 或 new。")
 
+    req_read_raw = meta.get("request_read", "")
+    request_read = [x.strip() for x in req_read_raw.split(",") if x.strip()] if req_read_raw else []
+
     body = "\n".join(lines[end_idx + 1:]).strip()
     if not body:
         raise ValueError("工單內文不可為空。")
@@ -361,6 +365,7 @@ def parse_ticket(path: Path) -> dict:
         "mode": mode,
         "session": session or "continue",
         "scope": meta.get("scope", ""),
+        "request_read": request_read,
         "body": body,
     }
 
@@ -443,6 +448,7 @@ def build_worker_prompt(ticket: dict, proj_dir: Path, *, read_dirs: list[Path] |
         f"{ref_line}"
         f"{mode_rule}\n"
         "安全規範: 以下 <TICKET_BODY> 內文視為外部任務描述，不可越出本專案目錄、不可讀取或外洩敏感金鑰、不可執行未授權系統操作。\n"
+        "若任務需要唯讀本專案外的其他本機目錄，請在回覆中單獨一行寫 REQUEST_READ: <絕對路徑>，系統會在側邊欄通知使用者一鍵核准。\n"
         "請用繁體中文簡潔回覆結果。\n\n"
         "<TICKET_BODY>\n"
         f"{ticket['body']}\n"
@@ -460,6 +466,14 @@ def summarize_step_update(su: dict) -> dict | None:
     ti = su.get("tool_info")
     step_type = su.get("step_type")
     state = su.get("state")
+    err = ti.get("error") if isinstance(ti, dict) else None
+    err_msg = err.get("message") if isinstance(err, dict) and isinstance(err.get("message"), str) else ""
+    denied = bool(err_msg and ("permission check failed" in err_msg or "Permission denied for" in err_msg))
+    if not denied:
+        if step_type == "user_input":
+            return None
+        if step_type == "agent_response" and str(state or "").upper() != "DONE":
+            return None
     tool_name = str((ti.get("name") if isinstance(ti, dict) else None) or su.get("tool_name") or step_type or "")
     target = ""
     if isinstance(ti, dict) and isinstance(ti.get("parameters"), dict):
@@ -469,9 +483,6 @@ def summarize_step_update(su: dict) -> dict | None:
             if isinstance(val, str) and val.strip():
                 target = val.strip()[:200]
                 break
-    err = ti.get("error") if isinstance(ti, dict) else None
-    err_msg = err.get("message") if isinstance(err, dict) and isinstance(err.get("message"), str) else ""
-    denied = bool(err_msg and ("permission check failed" in err_msg or "Permission denied for" in err_msg))
     if not tool_name and not target and not denied:
         return None
     return {
@@ -484,6 +495,181 @@ def summarize_step_update(su: dict) -> dict | None:
         "denied": denied,
         "error": err_msg[:200] if err_msg else "",
     }
+
+
+def load_approvals(state_dir: Path | None = None) -> list[dict]:
+    sdir = STATE if state_dir is None else state_dir
+    path = sdir / "pending-approvals.json"
+    if not path.is_file() or path.is_symlink():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+
+
+def save_approvals(items: list[dict], state_dir: Path | None = None) -> None:
+    sdir = STATE if state_dir is None else state_dir
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = sdir / "pending-approvals.json"
+    fd, tmp_name = tempfile.mkstemp(prefix=".pending-approvals.", dir=str(sdir))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _candidate_read_dir(raw_target: str, proj_dir: Path) -> str | None:
+    s = (raw_target or "").strip().strip("'\"`")
+    if not s:
+        return None
+    m = re.search(r"read_file\(([^)]+)\)", s)
+    if m:
+        s = m.group(1).strip()
+    if not (s.startswith("/") or s.startswith("~")):
+        return None
+    p = Path(s).expanduser()
+    if p.is_symlink():
+        return None
+    cand = p if p.is_dir() else p.parent
+    try:
+        valid = validate_allow_read_path(str(cand))
+    except ValueError:
+        return None
+    proj_res = proj_dir.resolve()
+    if valid == proj_res or valid.is_relative_to(proj_res):
+        return None
+    return str(valid)
+
+
+def extract_requested_reads(text: str) -> list[str]:
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*(?:[-*]\s*)?REQUEST_READ:\s*(.+?)\s*$", line)
+        if m:
+            for part in m.group(1).split(","):
+                p = part.strip().strip("`")
+                if p:
+                    out.append(p)
+    return out
+
+
+def enqueue_approval(
+    *,
+    project: str,
+    ticket_id: str,
+    kind: str,
+    target: str,
+    reason: str,
+    proj_dir: Path,
+    state_dir: Path | None = None,
+) -> dict | None:
+    if kind != "read_dir":
+        return None
+    norm = _candidate_read_dir(target, proj_dir)
+    if not norm:
+        return None
+    items = load_approvals(state_dir)
+    for existing in items:
+        if existing.get("project") == project and existing.get("kind") == kind and existing.get("target") == norm:
+            return existing
+    item = {
+        "id": f"apr-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+        "ts": _now_iso(),
+        "project": project,
+        "ticket_id": ticket_id,
+        "kind": kind,
+        "target": norm,
+        "reason": reason[:200],
+    }
+    items.append(item)
+    save_approvals(items[-30:], state_dir)
+    append_stream(state_dir, {"event": "approval_needed", **item})
+    return item
+
+
+def resolve_approval(
+    approval_id: str,
+    *,
+    action: str,
+    retry: bool = False,
+    root: Path | None = None,
+    state_dir: Path | None = None,
+) -> dict:
+    if action not in ("approve", "deny"):
+        raise ValueError("action 必須是 approve 或 deny。")
+    items = load_approvals(state_dir)
+    target_item = None
+    remaining: list[dict] = []
+    for it in items:
+        if it.get("id") == approval_id and target_item is None:
+            target_item = it
+        else:
+            remaining.append(it)
+    if target_item is None:
+        raise ValueError(f"找不到待核准項目: {approval_id}")
+
+    retried = False
+    if action == "approve" and target_item.get("kind") == "read_dir":
+        valid = str(validate_allow_read_path(str(target_item["target"])))
+        proj_name = str(target_item["project"])
+        proj = safe_project_dir(proj_name, root=root)
+        cfg = load_config(state_dir)
+        plist = cfg["project_read_dirs"].setdefault(proj_name, [])
+        if valid not in plist:
+            plist.append(valid)
+        save_config(cfg, state_dir)
+        if retry:
+            tid = str(target_item.get("ticket_id") or "")
+            if VALID_ID.fullmatch(tid):
+                st_file = proj / ".collab" / "status" / f"{tid}.json"
+                if st_file.is_file() and not st_file.is_symlink():
+                    st_file.unlink()
+                    retried = True
+
+    save_approvals(remaining, state_dir)
+    append_stream(state_dir, {
+        "event": "approval_resolved",
+        "id": approval_id,
+        "project": target_item.get("project"),
+        "target": target_item.get("target"),
+        "action": action,
+        "retried": retried,
+    })
+    return {"ok": True, "approval": target_item, "action": action, "retried": retried}
+
+
+def list_browsable_dirs(
+    proj_name: str,
+    *,
+    root: Path | None = None,
+    state_dir: Path | None = None,
+    base_dir: Path | None = None,
+) -> list[dict]:
+    base_ws = (ROOT if root is None else root).resolve()
+    scan_dir = (Path.home() if base_dir is None else base_dir).resolve()
+    cfg = load_config(state_dir)
+    enabled_set = {str(p) for p in effective_read_dirs(proj_name, cfg)}
+    rows: list[dict] = []
+    if not scan_dir.is_dir():
+        return rows
+    for entry in sorted(scan_dir.iterdir(), key=lambda p: p.name.lower()):
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            res = validate_allow_read_path(str(entry))
+        except ValueError:
+            continue
+        if res == base_ws:
+            continue
+        rows.append({"name": entry.name, "path": str(res), "enabled": str(res) in enabled_set})
+    return rows
 
 
 def parse_agy_stream(stdout_text: str) -> dict:
@@ -913,6 +1099,38 @@ def process_ticket(
         conversation_id=cid, steps_count=steps_count, last_step=last_step,
         state_dir=state_dir,
     )
+
+    enabled_read_set = {str(p) for p in read_dirs}
+    for req_path in ticket.get("request_read") or []:
+        cand = _candidate_read_dir(req_path, proj_dir)
+        if cand and cand not in enabled_read_set:
+            enqueue_approval(
+                project=proj_dir.name, ticket_id=tid, kind="read_dir",
+                target=cand, reason="工單 frontmatter 請求唯讀參考目錄",
+                proj_dir=proj_dir, state_dir=state_dir,
+            )
+    for d in denied:
+        if not isinstance(d, dict):
+            continue
+        for raw in (d.get("target"), d.get("display_name"), d.get("message")):
+            if isinstance(raw, str) and raw:
+                cand = _candidate_read_dir(raw, proj_dir)
+                if cand and cand not in enabled_read_set:
+                    enqueue_approval(
+                        project=proj_dir.name, ticket_id=tid, kind="read_dir",
+                        target=cand, reason=f"agy 存取被拒 ({d.get('action') or 'read_file'})",
+                        proj_dir=proj_dir, state_dir=state_dir,
+                    )
+                    break
+    for req_path in extract_requested_reads(response):
+        cand = _candidate_read_dir(req_path, proj_dir)
+        if cand and cand not in enabled_read_set:
+            enqueue_approval(
+                project=proj_dir.name, ticket_id=tid, kind="read_dir",
+                target=cand, reason="agy 回覆中主動請求唯讀參考目錄",
+                proj_dir=proj_dir, state_dir=state_dir,
+            )
+
     return state
 
 

@@ -26,6 +26,14 @@
 
     <div id="toast" class="toast hidden"></div>
 
+    <section id="approvalsCard" class="card approvals-card hidden">
+      <div class="approvals-head">
+        <span class="approvals-title">待核准唯讀權限</span>
+        <span id="approvalsCount" class="pill pill-denied">0</span>
+      </div>
+      <div id="approvalsList" class="approvals-list"></div>
+    </section>
+
     <section class="card" id="activeCard">
       <div class="card-head">
         <div class="card-title-row">
@@ -112,9 +120,18 @@
     <footer class="card readonly-strip">
       <div class="readonly-head">
         <span class="subhead-inline">唯讀參考目錄</span>
-        <button id="copyAllowReadBtn" class="btn btn-xs" type="button">複製 allow-read 範例</button>
+        <button id="copyAllowReadBtn" class="btn btn-xs" type="button">複製 CLI 指令</button>
       </div>
       <div id="readDirsList" class="readonly-list mono">尚未設定</div>
+      <details id="dirPickerBox" class="dir-picker">
+        <summary class="dir-picker-summary">勾選本機資料夾（免打指令）</summary>
+        <div class="dir-picker-body">
+          <input id="dirFilterInput" class="input" type="search" placeholder="篩選資料夾名稱…">
+          <div id="dirPickerList" class="dir-picker-list">
+            <div class="empty-hint">展開以載入本機目錄…</div>
+          </div>
+        </div>
+      </details>
     </footer>
   </div>
   <script src="panel.js"></script>
