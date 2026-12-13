@@ -78,6 +78,9 @@ elif scenario == "resume_fail_then_ok":
     print(json.dumps({"event": "init", "conversation_id": "cid-fresh-999"}), flush=True)
     print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "重開新對話成功", "denied_actions": []}}), flush=True)
     sys.exit(0)
+elif scenario == "resume_partial_edit":
+    Path("partial_edit.txt").write_text("edited\\n", encoding="utf-8")
+    sys.exit(1)
 elif scenario == "hang_with_child":
     import subprocess, time
     subprocess.Popen(["sleep", "60"])
@@ -691,6 +694,150 @@ class TestCollab(unittest.TestCase):
 
         with urllib.request.urlopen(base_url + "/md.js") as resp:
             self.assertIn(b"GbxMarkdown", resp.read())
+
+    def test_second_review_fixes(self):
+        # H1: .git deny rules in settings + fsmonitor injection ignored in _git_status_snapshot
+        cfg_w = json.loads(collab.build_agy_settings(self.proj, "work"))
+        deny_w = cfg_w["permissions"]["deny"]
+        self.assertIn(f"write_file({self.proj}/.git/)", deny_w)
+        self.assertIn(f"write_file({self.proj}/.gitattributes)", deny_w)
+        self.assertIn("command(git config)", deny_w)
+
+        subprocess.run(["git", "-C", str(self.proj), "init"], check=True, capture_output=True)
+        marker = self.base / "fsmon_pwned"
+        git_cfg = self.proj / ".git" / "config"
+        git_cfg.write_text(
+            git_cfg.read_text(encoding="utf-8") + f'\n[core]\n\tfsmonitor = "touch {marker}"\n',
+            encoding="utf-8",
+        )
+        (self.proj / "clean.txt").write_text("hi\n", encoding="utf-8")
+        snap = collab._git_status_snapshot(self.proj)
+        self.assertIsNotNone(snap)
+        self.assertFalse(marker.exists())
+
+        # H2: bwrap prefix masks state_dir & binds .collab/.git read-only
+        collab.ensure_collab_dirs(self.proj)
+        prefix = collab.build_bwrap_prefix(self.proj, self.state)
+        self.assertIn("--tmpfs", prefix)
+        self.assertIn(str(self.state.resolve()), prefix)
+        self.assertIn("--ro-bind", prefix)
+        self.assertIn(str((self.proj / ".collab").resolve()), prefix)
+        self.assertIn(str((self.proj / ".git").resolve()), prefix)
+
+        # H3: reject ancestors of home / system / sensitive / workspace dirs & ~/.config
+        for bad_path in (Path.home().parent, Path.home() / ".local", Path.home() / ".local/share", self.root, self.base):
+            if bad_path.exists():
+                with self.assertRaises(ValueError, msg=str(bad_path)):
+                    collab.validate_allow_read_path(str(bad_path), workspace_root=self.root)
+        cfg_dir = Path.home() / ".config"
+        if cfg_dir.is_dir() and not cfg_dir.is_symlink():
+            with self.assertRaises(ValueError):
+                collab.validate_allow_read_path(str(cfg_dir), workspace_root=self.root)
+
+        # M1: claim_ticket atomically transitions deferred -> running under lock
+        st_def = self.proj / ".collab/status/def-1.json"
+        st_def.write_text(json.dumps({"id": "def-1", "state": "deferred"}), encoding="utf-8")
+        self.assertTrue(collab.claim_ticket(st_def, {"id": "def-1", "state": "running"}))
+        self.assertFalse(collab.claim_ticket(st_def, {"id": "def-1", "state": "running"}))
+        st_def.unlink()
+
+        # M2: --resume fallback does NOT re-run if files were modified before crash
+        collab.write_project_session(self.proj, "cid-keep-1", "prev")
+        p_part = self._write_ticket("part-1.md", "---\nfrom: gemini\nto: agy\nmode: work\n---\npartial\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "resume_partial_edit"}):
+            res_part = collab.process_ticket(self.proj, p_part, agy_bin=str(self.fake_agy), state_dir=self.state)
+        self.assertEqual(res_part, "failed")
+        self.assertEqual(collab.read_project_session(self.proj)["conversation_id"], "cid-keep-1")
+
+        # M3: min_settle_age defers brand-new tickets until settled
+        p_fresh = self._write_ticket("fresh-1.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nfresh\n")
+        self.assertIsNone(collab.process_ticket(self.proj, p_fresh, agy_bin=str(self.fake_agy), state_dir=self.state, min_settle_age=5.0))
+        old_ts = time.time() - 10.0
+        os.utime(p_fresh, (old_ts, old_ts))
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "success"}):
+            self.assertEqual(collab.process_ticket(self.proj, p_fresh, agy_bin=str(self.fake_agy), state_dir=self.state, min_settle_age=5.0), "done")
+
+        # M5: recover_orphaned_tickets ignores unrelated live PID (mismatched ticks) & still transitions ticket
+        (self.proj / ".collab/status/reuse-1.json").write_text(
+            json.dumps({"id": "reuse-1", "state": "running", "mode": "work", "pid": os.getpid(), "proc_start_ticks": 1, "daemon_pid": 99999999}),
+            encoding="utf-8",
+        )
+        self.assertEqual(collab.recover_orphaned_tickets(root=self.root, state_dir=self.state), 1)
+        self.assertEqual(json.loads((self.proj / ".collab/status/reuse-1.json").read_text())["state"], "failed")
+
+        # M6: oversized file uses BIG fingerprint without read_bytes()
+        big_f = self.proj / "huge.bin"
+        big_f.write_bytes(b"0123456789")
+        with patch.object(collab, "_MAX_HASH_BYTES", 4):
+            fp = collab._file_fingerprint(big_f)
+        self.assertTrue(fp.startswith(b"BIG:10:"))
+
+        # M8: work approval retry creates continuation ticket without deleting original status; ask deletes status+log
+        ext_dir = self.base / "ext-ref"
+        ext_dir.mkdir()
+        self._write_ticket("wk-1.md", "---\nfrom: gemini\nto: agy\nmode: work\n---\nwork step\n")
+        (self.proj / ".collab/status/wk-1.json").write_text(json.dumps({"id": "wk-1", "state": "denied", "mode": "work"}))
+        apr_w = collab.enqueue_approval(
+            project="demo", ticket_id="wk-1", kind="read_dir", target=str(ext_dir),
+            reason="need ext", proj_dir=self.proj, state_dir=self.state,
+        )
+        res_w = collab.resolve_approval(apr_w["id"], action="approve", retry=True, root=self.root, state_dir=self.state)
+        self.assertTrue(res_w["retried"])
+        self.assertIn("continuation_id", res_w)
+        self.assertTrue((self.proj / ".collab/status/wk-1.json").exists())
+        self.assertTrue((self.proj / ".collab/requests" / f"{res_w['continuation_id']}.md").exists())
+
+        # M7 + M10: SSE rotation doesn't replay old lines & global read_dirs protected from project remove
+        global_dir = self.base / "global-shared"
+        global_dir.mkdir()
+        cfg = collab.load_config(self.state)
+        cfg["read_dirs"].append(str(global_dir))
+        collab.save_config(cfg, self.state)
+
+        stream_p = self.state / "collab-stream.jsonl"
+        stream_p.write_text('{"event":"old_before_rot"}\n' * 10, encoding="utf-8")
+
+        httpd, _ = collab_ui.start_server(root=self.root, state_dir=self.state, port=0)
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        tok = httpd.ui_token
+
+        # M10: removing global dir from project returns 400 and keeps cfg["read_dirs"]
+        rm_global = urllib.request.Request(
+            f"{base_url}/api/read-dirs",
+            data=json.dumps({"project": "demo", "action": "remove", "path": str(global_dir)}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_g:
+            urllib.request.urlopen(rm_global)
+        self.assertEqual(ctx_g.exception.code, 400)
+        self.assertIn(str(global_dir), collab.load_config(self.state)["read_dirs"])
+
+        # M7: connect SSE, rotate/truncate stream file smaller with an old line, ensure old_after_rot is NOT replayed on shrink
+        sse_req = urllib.request.Request(f"{base_url}/api/stream?token={tok}")
+        with urllib.request.urlopen(sse_req, timeout=3) as resp:
+            chunk = b""
+            while b": connected" not in chunk:
+                line = resp.readline()
+                if not line:
+                    break
+                chunk += line
+            # Truncate to a smaller size
+            stream_p.write_text('{"event":"rotated_old"}\n', encoding="utf-8")
+            time.sleep(0.45)
+            # Now append a fresh live event
+            collab.append_stream(self.state, {"event": "after_rotate_live"})
+            collected = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                l = resp.readline().decode("utf-8", "replace")
+                collected.append(l)
+                if "after_rotate_live" in l:
+                    break
+            joined = "".join(collected)
+            self.assertIn("after_rotate_live", joined)
+            self.assertNotIn("rotated_old", joined)
 
 
 if __name__ == "__main__":

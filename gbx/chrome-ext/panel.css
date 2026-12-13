@@ -76,6 +76,7 @@ button { font: inherit; color: inherit; }
 .rdir-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
 .rdir-x { background: none; border: 0; padding: 0 2px; color: var(--dim); font-size: 12px; line-height: 1; cursor: pointer; }
 .rdir-x:hover { color: var(--err); }
+.rdir-tag { font-size: 10px; color: var(--dim); padding: 0 2px; }
 .picker-box { padding: 4px 8px 8px; border-top: 1px solid var(--line); margin-top: 2px; }
 .picker-box summary { cursor: pointer; font-size: 12px; color: var(--dim); padding: 3px 0; user-select: none; }
 .picker-box summary:hover { color: var(--text); }

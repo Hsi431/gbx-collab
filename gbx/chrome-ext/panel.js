@@ -154,8 +154,10 @@
   }
   function notifyApproval(item) {
     if (typeof chrome === "undefined" || !chrome.notifications || !chrome.notifications.create) return;
+    const iconUrl = (chrome.runtime && chrome.runtime.getURL) ? chrome.runtime.getURL("icon128.png") : "icon128.png";
     chrome.notifications.create(`apr-${item.id}`, {
       type: "basic",
+      iconUrl,
       title: `AGY 請求唯讀權限（${item.project}）`,
       message: `${item.target}\n${item.reason || "請在側邊欄核准或拒絕"}`,
     }).catch(() => {});
@@ -174,6 +176,9 @@
     }
     seenApprovalIds = currentIds;
     approvalsInitialized = true;
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ gbx_seen_approvals: Array.from(currentIds) }).catch(() => {});
+    }
 
     if (!items.length) {
       card.classList.add("hidden");
@@ -191,7 +196,7 @@
       const reason = h("div", "apr-reason", item.reason || "請求唯讀外部目錄");
       const actions = h("div", "apr-actions");
 
-      const bRetry = h("button", "btn-xs btn-amber", "開放並重跑");
+      const bRetry = h("button", "btn-xs btn-amber", "開放並續做");
       bRetry.type = "button";
       bRetry.onclick = () => handleApproval(item.id, "approve", true);
       const bAllow = h("button", "btn-xs btn-primary", "僅開放");
@@ -208,12 +213,17 @@
   }
   async function handleApproval(id, action, retry) {
     try {
-      await api("/api/approve", {
+      const res = await api("/api/approve", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, action, retry }),
       });
-      toast(action === "approve" ? (retry ? "已開放並排入重跑" : "已開放唯讀權限") : "已拒絕請求");
+      if (action === "approve") {
+        if (res && res.continuation_id) toast(`已開放並建立續做工單：${res.continuation_id}`);
+        else toast(retry ? "已開放並排入重跑" : "已開放唯讀權限");
+      } else {
+        toast("已拒絕請求");
+      }
       await refreshState();
       if ($("dirPickerBox").open) await loadBrowseDirs();
     } catch (e) {
@@ -316,20 +326,34 @@
     $("resetSessionBtn").disabled = !cur;
     const rd = $("readDirs");
     rd.textContent = "";
+    const globalSet = new Set((proj && proj.global_read_dirs) || []);
+    const projOnlyList = (stateData.config && stateData.config.project_read_dirs && proj && stateData.config.project_read_dirs[proj.name]) || [];
+    const projOnlySet = new Set(projOnlyList);
     if (proj && proj.read_dirs && proj.read_dirs.length) {
       for (const dir of proj.read_dirs) {
         const chip = h("span", "rdir-chip");
         const txt = h("span", "rdir-text", dir);
         txt.title = dir;
-        const rm = h("button", "rdir-x", "×");
-        rm.type = "button";
-        rm.title = "移除唯讀權限";
-        rm.onclick = () => toggleReadDir(proj.name, dir, false);
-        chip.append(txt, rm);
+        if (globalSet.has(dir) && !projOnlySet.has(dir)) {
+          chip.append(txt, h("span", "rdir-tag", "全域"));
+        } else {
+          const rm = h("button", "rdir-x", "×");
+          rm.type = "button";
+          rm.title = "移除唯讀權限";
+          rm.onclick = () => toggleReadDir(proj.name, dir, false);
+          chip.append(txt, rm);
+        }
         rd.append(chip);
       }
     } else {
       rd.textContent = "尚未設定（點下方勾選資料夾即可開放）";
+    }
+    const iso = $("isoStatus");
+    if (iso) {
+      const bwrapOn = !!(stateData.isolation && stateData.isolation.bwrap_active);
+      iso.textContent = bwrapOn
+        ? "OS 路徑遮罩已啟用 (bwrap)"
+        : "僅 agy --sandbox（未啟用 bwrap 路徑遮罩）";
     }
     renderHint();
   }

@@ -43,11 +43,33 @@ WORK_CMDS = (
     "mkdir", "cp", "mv", "diff", "head", "tail", "wc",
 )
 DENY_CMDS = (
-    "git push", "sudo", "rm -rf", "docker", "systemctl", "curl", "wget",
+    "git push", "git config", "sudo", "rm -rf", "docker", "systemctl", "curl", "wget",
     "tmux kill-server", "tmux kill-session", "tmux new-session", "tmux new", "tmux send-keys",
 )
 _SENSITIVE_SYS_DIRS = (Path("/etc"), Path("/proc"), Path("/sys"), Path("/dev"))
-_SENSITIVE_HOME_SUBDIRS = (".ssh", ".gnupg", ".aws", ".gemini", ".claude", ".codex", ".local/share/gbx")
+_SENSITIVE_HOME_SUBDIRS = (
+    ".ssh", ".gnupg", ".aws", ".gemini", ".claude", ".codex",
+    ".local/share/gbx", ".local/share/keyrings", ".config",
+    ".kube", ".docker", ".mozilla", ".pki",
+)
+_BWRAP_MASK_HOME_SUBDIRS = (
+    ".ssh", ".gnupg", ".aws", ".claude", ".codex",
+    ".local/share/keyrings", ".kube", ".docker", ".mozilla", ".pki",
+    ".config/gh", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware",
+)
+_SAFE_GIT_ARGS = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.attributesfile=/dev/null",
+    "-c", "core.autocrlf=false",
+    "-c", "diff.external=",
+    "-c", "core.pager=cat",
+    "-c", "filter.lfs.clean=",
+    "-c", "filter.lfs.smudge=",
+    "--no-optional-locks",
+)
+_MAX_HASH_BYTES = 16 * 1024 * 1024
+_BWRAP_CACHE: dict[str, bool] = {}
 
 HANDOFF_TEMPLATE = """# 協作交接紀錄 (HANDOFF)
 
@@ -192,7 +214,7 @@ def append_step_log(collab_dir: Path, ticket_id: str, step: dict) -> None:
         os.close(fd)
 
 
-def validate_allow_read_path(raw: str) -> Path:
+def validate_allow_read_path(raw: str, *, workspace_root: Path | None = None) -> Path:
     p = Path(raw).expanduser()
     if p.is_symlink():
         raise ValueError(f"不允許符號連結目錄: {raw}")
@@ -200,15 +222,18 @@ def validate_allow_read_path(raw: str) -> Path:
     if not res.is_dir():
         raise ValueError(f"參考目錄不存在或非資料夾: {raw}")
     home_res = Path.home().resolve()
-    if res == Path("/") or res == home_res:
-        raise ValueError(f"不允許開放過寬的根目錄: {res}")
+    if res == Path("/") or res == home_res or home_res.is_relative_to(res):
+        raise ValueError(f"不允許開放過寬或包含家目錄的目錄: {res}")
+    ws_res = (ROOT if workspace_root is None else workspace_root).resolve()
+    if res == ws_res or ws_res.is_relative_to(res):
+        raise ValueError(f"不允許開放工作區根目錄或其上層: {res}")
     for sys_dir in _SENSITIVE_SYS_DIRS:
-        if res == sys_dir or res.is_relative_to(sys_dir):
+        if res == sys_dir or res.is_relative_to(sys_dir) or sys_dir.is_relative_to(res):
             raise ValueError(f"不允許開放系統目錄: {res}")
     for sub in _SENSITIVE_HOME_SUBDIRS:
         sens = (home_res / sub).resolve()
-        if res == sens or res.is_relative_to(sens):
-            raise ValueError(f"不允許開放敏感設定目錄: {res}")
+        if res == sens or res.is_relative_to(sens) or sens.is_relative_to(res):
+            raise ValueError(f"不允許開放或涵蓋敏感設定目錄: {res}")
     return res
 
 
@@ -280,13 +305,13 @@ def save_config(cfg: dict, state_dir: Path | None = None) -> None:
         raise
 
 
-def effective_read_dirs(proj_name: str, cfg: dict) -> list[Path]:
+def effective_read_dirs(proj_name: str, cfg: dict, *, workspace_root: Path | None = None) -> list[Path]:
     raw_list = list(cfg.get("read_dirs", [])) + list(cfg.get("project_read_dirs", {}).get(proj_name, []))
     out: list[Path] = []
     seen: set[Path] = set()
     for raw in raw_list:
         try:
-            valid = validate_allow_read_path(raw)
+            valid = validate_allow_read_path(raw, workspace_root=workspace_root)
         except ValueError:
             continue
         if valid not in seen:
@@ -464,9 +489,59 @@ def build_agy_settings(
 
     deny = [f"command({c})" for c in DENY_CMDS]
     deny.append(f"write_file({_dir_prefix(proj_dir / '.collab')})")
+    deny.append(f"write_file({_dir_prefix(proj_dir / '.git')})")
+    deny.append(f"write_file({proj_dir / '.gitattributes'})")
     if proj_real != proj_dir:
         deny.append(f"write_file({_dir_prefix(proj_real / '.collab')})")
+        deny.append(f"write_file({_dir_prefix(proj_real / '.git')})")
+        deny.append(f"write_file({proj_real / '.gitattributes'})")
     return json.dumps({"permissions": {"allow": allow, "deny": deny}}, ensure_ascii=False, separators=(",", ":"))
+
+
+def probe_bwrap() -> bool:
+    cached = _BWRAP_CACHE.get("ok")
+    if cached is not None:
+        return cached
+    if not shutil.which("bwrap"):
+        _BWRAP_CACHE["ok"] = False
+        return False
+    try:
+        res = subprocess.run(
+            ["bwrap", "--dev-bind", "/", "/", "true"],
+            capture_output=True, timeout=2, check=False,
+        )
+        ok = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _BWRAP_CACHE["ok"] = ok
+    return ok
+
+
+def isolation_status() -> dict:
+    return {"bwrap_available": bool(shutil.which("bwrap")), "bwrap_active": probe_bwrap()}
+
+
+def build_bwrap_prefix(proj_dir: Path, state_dir: Path | None) -> list[str]:
+    prefix = ["bwrap", "--dev-bind", "/", "/"]
+    sdir = (STATE if state_dir is None else state_dir).resolve()
+    if sdir.is_dir() and not sdir.is_symlink():
+        prefix.extend(["--tmpfs", str(sdir)])
+    home_res = Path.home().resolve()
+    for sub in _BWRAP_MASK_HOME_SUBDIRS:
+        target = (home_res / sub).resolve()
+        if target.is_dir() and not target.is_symlink():
+            prefix.extend(["--tmpfs", str(target)])
+    collab_res = (proj_dir / ".collab").resolve()
+    if collab_res.is_dir() and not collab_res.is_symlink():
+        prefix.extend(["--ro-bind", str(collab_res), str(collab_res)])
+    git_res = (proj_dir / ".git").resolve()
+    if git_res.is_dir() and not git_res.is_symlink():
+        prefix.extend(["--ro-bind", str(git_res), str(git_res)])
+    gitattr_res = (proj_dir / ".gitattributes").resolve()
+    if gitattr_res.is_file() and not gitattr_res.is_symlink():
+        prefix.extend(["--ro-bind", str(gitattr_res), str(gitattr_res)])
+    prefix.append("--")
+    return prefix
 
 
 def build_worker_prompt(ticket: dict, proj_dir: Path, *, read_dirs: list[Path] | None = None) -> str:
@@ -621,7 +696,7 @@ def _candidate_read_dir(raw_target: str, proj_dir: Path) -> str | None:
         return None
     cand = p if p.is_dir() else p.parent
     try:
-        valid = validate_allow_read_path(str(cand))
+        valid = validate_allow_read_path(str(cand), workspace_root=proj_dir.parent)
     except ValueError:
         return None
     proj_res = proj_dir.resolve()
@@ -699,7 +774,8 @@ def resolve_approval(
 
     retried = False
     if action == "approve" and target_item.get("kind") == "read_dir":
-        valid = str(validate_allow_read_path(str(target_item["target"])))
+        ws_root = ROOT if root is None else root
+        valid = str(validate_allow_read_path(str(target_item["target"]), workspace_root=ws_root))
         proj_name = str(target_item["project"])
         proj = safe_project_dir(proj_name, root=root)
         cfg = load_config(state_dir)
@@ -710,10 +786,40 @@ def resolve_approval(
         if retry:
             tid = str(target_item.get("ticket_id") or "")
             if VALID_ID.fullmatch(tid):
+                mode = ""
+                req_file = proj / ".collab" / "requests" / f"{tid}.md"
                 st_file = proj / ".collab" / "status" / f"{tid}.json"
-                if st_file.is_file() and not st_file.is_symlink():
-                    st_file.unlink()
+                try:
+                    mode = parse_ticket(req_file)["mode"]
+                except (OSError, ValueError):
+                    if st_file.is_file() and not st_file.is_symlink():
+                        try:
+                            st_obj = json.loads(st_file.read_text(encoding="utf-8"))
+                            if isinstance(st_obj, dict):
+                                mode = str(st_obj.get("mode") or "")
+                        except (OSError, json.JSONDecodeError):
+                            pass
+                if mode == "work":
+                    cont_id, _ = submit_ticket(
+                        proj,
+                        to="agy",
+                        sender="human",
+                        mode="work",
+                        session="continue",
+                        body=(
+                            f"已開放唯讀參考目錄 {valid}，請沿用目前對話接著完成原工單 {tid} 的剩餘工作，"
+                            "勿重複已完成的修改。"
+                        ),
+                    )
                     retried = True
+                    target_item["continuation_id"] = cont_id
+                else:
+                    if st_file.is_file() and not st_file.is_symlink():
+                        st_file.unlink()
+                        retried = True
+                    log_file = proj / ".collab" / "logs" / f"{tid}.jsonl"
+                    if log_file.is_file() and not log_file.is_symlink():
+                        log_file.unlink()
 
     save_approvals(remaining, state_dir)
     append_stream(state_dir, {
@@ -724,7 +830,10 @@ def resolve_approval(
         "action": action,
         "retried": retried,
     })
-    return {"ok": True, "approval": target_item, "action": action, "retried": retried}
+    res_out = {"ok": True, "approval": target_item, "action": action, "retried": retried}
+    if target_item.get("continuation_id"):
+        res_out["continuation_id"] = target_item["continuation_id"]
+    return res_out
 
 
 def list_browsable_dirs(
@@ -737,7 +846,7 @@ def list_browsable_dirs(
     base_ws = (ROOT if root is None else root).resolve()
     scan_dir = (Path.home() if base_dir is None else base_dir).resolve()
     cfg = load_config(state_dir)
-    enabled_set = {str(p) for p in effective_read_dirs(proj_name, cfg)}
+    enabled_set = {str(p) for p in effective_read_dirs(proj_name, cfg, workspace_root=base_ws)}
     rows: list[dict] = []
     if not scan_dir.is_dir():
         return rows
@@ -745,7 +854,7 @@ def list_browsable_dirs(
         if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
             continue
         try:
-            res = validate_allow_read_path(str(entry))
+            res = validate_allow_read_path(str(entry), workspace_root=base_ws)
         except ValueError:
             continue
         if res == base_ws:
@@ -808,10 +917,40 @@ def parse_agy_stream(stdout_text: str) -> dict:
     }
 
 
+def _safe_git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_EXTERNAL_DIFF": "",
+    })
+    return env
+
+
+def _file_fingerprint(full: Path) -> bytes:
+    try:
+        if full.is_symlink():
+            return b"L:" + os.readlink(full).encode("utf-8", "surrogateescape")
+        st = full.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return b""
+        if st.st_size > _MAX_HASH_BYTES:
+            return f"BIG:{st.st_size}:{st.st_mtime_ns}".encode("ascii")
+        h = hashlib.sha256()
+        with full.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.digest()
+    except OSError:
+        return b"ERR"
+
+
 def _git_status_snapshot(proj_dir: Path) -> dict[str, tuple[str, bytes]] | None:
+    git_env = _safe_git_env()
     top_res = subprocess.run(
-        ["git", "-C", str(proj_dir), "rev-parse", "--show-toplevel"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+        ["git", *_SAFE_GIT_ARGS, "-C", str(proj_dir), "rev-parse", "--show-toplevel"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=git_env, check=False,
     )
     if top_res.returncode != 0:
         return None
@@ -824,8 +963,8 @@ def _git_status_snapshot(proj_dir: Path) -> dict[str, tuple[str, bytes]] | None:
     collab_prefix = ".collab" if rel_proj in ("", ".") else f"{rel_proj}/.collab"
 
     res = subprocess.run(
-        ["git", "-C", str(proj_dir), "status", "--porcelain", "-z", "-uall", "--", "."],
-        capture_output=True, check=False,
+        ["git", *_SAFE_GIT_ARGS, "-C", str(proj_dir), "status", "--porcelain", "-z", "-uall", "--", "."],
+        capture_output=True, env=git_env, check=False,
     )
     if res.returncode != 0:
         return None
@@ -851,15 +990,7 @@ def _git_status_snapshot(proj_dir: Path) -> dict[str, tuple[str, bytes]] | None:
             continue
         key = f"{p1} -> {p2}" if p2 else p1
         full = toplevel / (p2 or p1)
-        digest = b""
-        try:
-            if full.is_symlink():
-                digest = b"L:" + os.readlink(full).encode("utf-8", "surrogateescape")
-            elif full.is_file():
-                digest = hashlib.sha256(full.read_bytes()).digest()
-        except OSError:
-            digest = b"ERR"
-        snap[key] = (xy, digest)
+        snap[key] = (xy, _file_fingerprint(full))
     return snap
 
 
@@ -877,7 +1008,7 @@ def _diff_git_snapshots(
             changed.append(f"{val[0]} {k}")
     for k in sorted(pre):
         if k not in post:
-            changed.append(f"D/clean {k}")
+            changed.append(f"removed {k}")
     return changed
 
 
@@ -893,15 +1024,23 @@ def claim_ticket(status_path: Path, initial: dict) -> bool:
     try:
         fd = os.open(status_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
     except FileExistsError:
-        if not status_path.is_symlink() and status_path.is_file():
-            try:
-                cur = json.loads(status_path.read_text(encoding="utf-8"))
-                if isinstance(cur, dict) and cur.get("state") == "deferred":
-                    write_group_file(status_path, payload)
-                    return True
-            except (OSError, json.JSONDecodeError):
-                pass
-        return False
+        lock_path = status_path.parent / ".claim.lock"
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o660)
+        try:
+            os.fchmod(lock_fd, 0o660)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if not status_path.is_symlink() and status_path.is_file():
+                try:
+                    cur = json.loads(status_path.read_text(encoding="utf-8"))
+                    if isinstance(cur, dict) and cur.get("state") == "deferred":
+                        write_group_file(status_path, payload)
+                        return True
+                except (OSError, json.JSONDecodeError):
+                    pass
+            return False
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
     try:
         os.fchmod(fd, 0o660)
         os.write(fd, payload.encode("utf-8"))
@@ -1059,6 +1198,7 @@ def _exec_agy_stream(
     status_path: Path,
     running_state: dict,
     state_dir: Path | None,
+    use_bwrap: bool | None = None,
 ) -> dict:
     settings_json = build_agy_settings(
         proj_dir, mode, read_dirs=read_dirs, extra_cmds=extra_cmds, conversation_id=resume_cid,
@@ -1076,6 +1216,9 @@ def _exec_agy_stream(
         cmd.extend(["--resume", resume_cid])
     if model:
         cmd.extend(["--model", model])
+    bwrap_active = probe_bwrap() if use_bwrap is None else use_bwrap
+    if bwrap_active:
+        cmd = build_bwrap_prefix(proj_dir, state_dir) + cmd
     env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
 
     proc = subprocess.Popen(
@@ -1091,6 +1234,10 @@ def _exec_agy_stream(
         bufsize=1,
         start_new_session=True,
     )
+    running_state["pid"] = proc.pid
+    running_state["proc_start_ticks"] = _proc_start_ticks(proc.pid)
+    running_state["daemon_pid"] = os.getpid()
+    _write_status(status_path, running_state)
 
     stderr_chunks: list[str] = []
     stderr_len = 0
@@ -1221,6 +1368,25 @@ def _exec_agy_stream(
         if proc.stderr:
             proc.stderr.close()
 
+    stderr_text = "".join(stderr_chunks).strip()
+    if (
+        bwrap_active
+        and not timed_out
+        and rc != 0
+        and cid == resume_cid
+        and last_result is None
+        and steps_count == base_steps
+        and ("bwrap:" in stderr_text or "namespace" in stderr_text or "Operation not permitted" in stderr_text)
+    ):
+        _BWRAP_CACHE["ok"] = False
+        return _exec_agy_stream(
+            proj_dir=proj_dir, collab_dir=collab_dir, tid=tid, mode=mode,
+            prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
+            timeout_sec=timeout_sec, resume_cid=resume_cid, model=model,
+            agy_bin=agy_bin, status_path=status_path, running_state=running_state,
+            state_dir=state_dir, use_bwrap=False,
+        )
+
     return {
         "rc": rc,
         "timed_out": timed_out,
@@ -1229,7 +1395,7 @@ def _exec_agy_stream(
         "step_denied": step_denied,
         "steps_count": steps_count,
         "last_step": last_step,
-        "stderr": "".join(stderr_chunks).strip(),
+        "stderr": stderr_text,
     }
 
 
@@ -1244,6 +1410,7 @@ def process_ticket(
     agy_bin: str | None = None,
     state_dir: Path | None = None,
     min_malformed_age: float = 5.0,
+    min_settle_age: float = 0.0,
 ) -> str | None:
     if ticket_path.name.startswith(".") or ticket_path.suffix != ".md":
         return None
@@ -1251,6 +1418,12 @@ def process_ticket(
     stem = ticket_path.stem
     if ticket_path.is_symlink():
         return _write_rejection(collab_dir, stem, "工單不可為符號連結。", proj_name=proj_dir.name, state_dir=state_dir) if VALID_ID.fullmatch(stem) else None
+    if min_settle_age > 0:
+        try:
+            if (time.time() - ticket_path.lstat().st_mtime) < min_settle_age:
+                return None
+        except OSError:
+            return None
     try:
         ticket = parse_ticket(ticket_path)
     except ValueError as exc:
@@ -1324,7 +1497,7 @@ def process_ticket(
     check_rate_limit(max_per_hour, state_dir=state_dir)
 
     cfg = load_config(state_dir)
-    read_dirs = effective_read_dirs(proj_dir.name, cfg)
+    read_dirs = effective_read_dirs(proj_dir.name, cfg, workspace_root=proj_dir.parent)
     extra_cmds = cfg.get("extra_cmds", [])
     resume_cid = None
     if ticket.get("session", "continue") != "new":
@@ -1348,17 +1521,22 @@ def process_ticket(
             state_dir=state_dir,
         )
         if resume_cid and not run_res["timed_out"] and run_res["rc"] != 0 and run_res["last_result"] is None:
-            clear_project_session(proj_dir)
-            append_stream(state_dir, {"event": "resume_fallback", "project": proj_dir.name, "id": tid, "old_cid": resume_cid})
-            running_state["conversation_id"] = None
-            _write_status(status_path, running_state)
-            run_res = _exec_agy_stream(
-                proj_dir=proj_dir, collab_dir=collab_dir, tid=tid, mode=mode,
-                prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
-                timeout_sec=timeout_sec, resume_cid=None, model=model,
-                agy_bin=agy_bin, status_path=status_path, running_state=running_state,
-                state_dir=state_dir,
-            )
+            mid_snap = _git_status_snapshot(proj_dir)
+            if run_res["steps_count"] == 0 and not _diff_git_snapshots(pre_snap, mid_snap):
+                clear_project_session(proj_dir)
+                (collab_dir / "logs" / f"{tid}.jsonl").unlink(missing_ok=True)
+                append_stream(state_dir, {"event": "resume_fallback", "project": proj_dir.name, "id": tid, "old_cid": resume_cid})
+                running_state["conversation_id"] = None
+                running_state["steps_count"] = 0
+                running_state["last_step"] = None
+                _write_status(status_path, running_state)
+                run_res = _exec_agy_stream(
+                    proj_dir=proj_dir, collab_dir=collab_dir, tid=tid, mode=mode,
+                    prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
+                    timeout_sec=timeout_sec, resume_cid=None, model=model,
+                    agy_bin=agy_bin, status_path=status_path, running_state=running_state,
+                    state_dir=state_dir,
+                )
     except OSError as exc:
         msg = f"無法啟動 agy: {exc}"
         _finish_ticket(
@@ -1461,12 +1639,27 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _proc_start_ticks(pid: int) -> int | None:
+    if pid <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2:].split()
+        return int(fields[19]) if len(fields) > 19 else None
+    except (OSError, ValueError):
+        return None
+
+
 def recover_orphaned_tickets(root: Path | None = None, state_dir: Path | None = None) -> int:
     base = ROOT if root is None else root
     sdir = STATE if state_dir is None else state_dir
     if not base.is_dir() or base.is_symlink():
         return 0
     recovered = 0
+    my_pid = os.getpid()
     for proj in sorted(base.iterdir()):
         if proj.name.startswith((".", "-")) or proj.is_symlink() or not proj.is_dir():
             continue
@@ -1485,9 +1678,20 @@ def recover_orphaned_tickets(root: Path | None = None, state_dir: Path | None = 
                 continue
             if not isinstance(data, dict) or data.get("state") != "running":
                 continue
-            pid = data.get("pid")
-            if isinstance(pid, int) and _pid_alive(pid):
+            if data.get("daemon_pid") == my_pid:
                 continue
+            pid = data.get("pid")
+            rec_ticks = data.get("proc_start_ticks")
+            if isinstance(pid, int) and _pid_alive(pid) and isinstance(rec_ticks, int):
+                cur_ticks = _proc_start_ticks(pid)
+                if cur_ticks == rec_ticks:
+                    try:
+                        os.killpg(pid, signal.SIGTERM)
+                    except (ProcessLookupError, OSError):
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except OSError:
+                            pass
             tid = str(data.get("id") or st_file.stem)
             if not VALID_ID.fullmatch(tid):
                 continue
@@ -1500,6 +1704,7 @@ def recover_orphaned_tickets(root: Path | None = None, state_dir: Path | None = 
                 steps_count=int(data.get("steps_count") or 0),
                 last_step=data.get("last_step"),
                 completed=False, next_action="retry", state_dir=sdir,
+                extra={"from": data.get("from") or "-", "to": data.get("to") or "agy", "response_text": ""},
             )
             recovered += 1
     return recovered
@@ -1516,6 +1721,7 @@ def run_once(
     max_per_hour: int = 20,
     agy_bin: str | None = None,
     min_malformed_age: float = 5.0,
+    min_settle_age: float = 0.0,
 ) -> int:
     base = ROOT if root is None else root
     sdir = STATE if state_dir is None else state_dir
@@ -1547,7 +1753,7 @@ def run_once(
                 proj, ticket_path,
                 timeout=timeout, model=model, max_mode=max_mode,
                 max_per_hour=max_per_hour, agy_bin=agy_bin, state_dir=sdir,
-                min_malformed_age=min_malformed_age,
+                min_malformed_age=min_malformed_age, min_settle_age=min_settle_age,
             )
             if res is not None:
                 count += 1
@@ -1614,6 +1820,7 @@ def daemon(
                 run_once(
                     project_name, root=base, state_dir=sdir, timeout=timeout,
                     model=model, max_mode=max_mode, max_per_hour=max_per_hour, agy_bin=agy_bin,
+                    min_settle_age=1.5,
                 )
             except Exception as exc:
                 print(f"gbx collab 警告: {exc}", file=sys.stderr, flush=True)
@@ -1965,7 +2172,7 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
         else:
             target_list = cfg["read_dirs"]
         for raw in args.paths:
-            valid = str(validate_allow_read_path(raw))
+            valid = str(validate_allow_read_path(raw, workspace_root=base))
             if valid not in target_list:
                 target_list.append(valid)
         save_config(cfg, sdir)

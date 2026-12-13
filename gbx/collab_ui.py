@@ -203,6 +203,11 @@ def build_thread_payload(proj: Path, cid: str) -> dict:
 def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
     paused = (state_dir / "collab.paused").exists()
     cfg = collab.load_config(state_dir)
+    global_dirs = [
+        str(p) for p in collab.effective_read_dirs(
+            "", {"read_dirs": cfg.get("read_dirs", []), "project_read_dirs": {}}, workspace_root=root,
+        )
+    ]
     projects: list[dict] = []
     if root.is_dir() and not root.is_symlink():
         for entry in sorted(root.iterdir()):
@@ -226,7 +231,8 @@ def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
             projects.append({
                 "name": entry.name,
                 "session": collab.read_project_session(entry),
-                "read_dirs": [str(p) for p in collab.effective_read_dirs(entry.name, cfg)],
+                "read_dirs": [str(p) for p in collab.effective_read_dirs(entry.name, cfg, workspace_root=root)],
+                "global_read_dirs": global_dirs,
                 "tickets": tickets,
                 "conversations": conversations,
                 "unbound_count": unbound,
@@ -235,6 +241,7 @@ def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
         "paused": paused,
         "port": port,
         "root": str(root),
+        "isolation": collab.isolation_status(),
         "config": cfg,
         "approvals": collab.load_approvals(state_dir),
         "projects": projects,
@@ -493,8 +500,11 @@ class CollabUIHandler(BaseHTTPRequestHandler):
                 sent = False
                 if stream_path.is_file():
                     st = stream_path.stat()
-                    if ino != st.st_ino or st.st_size < pos:
+                    if ino is None:
+                        ino = st.st_ino
                         pos = 0
+                    elif ino != st.st_ino or st.st_size < pos:
+                        pos = st.st_size
                         ino = st.st_ino
                     if st.st_size > pos:
                         with stream_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -606,7 +616,7 @@ class CollabUIHandler(BaseHTTPRequestHandler):
             cfg = collab.load_config(sdir)
             if action == "add":
                 try:
-                    valid = str(collab.validate_allow_read_path(raw_path))
+                    valid = str(collab.validate_allow_read_path(raw_path, workspace_root=self.server.root))
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)}, origin=origin or None)
                     return
@@ -620,13 +630,15 @@ class CollabUIHandler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 plist = cfg["project_read_dirs"].get(proj_name, [])
+                if not any(x in targets for x in plist) and any(x in targets for x in cfg.get("read_dirs", [])):
+                    self._send_json(400, {"error": "此目錄為全域唯讀設定，請用 gbx collab revoke-read 移除以免影響其他專案。"}, origin=origin or None)
+                    return
                 cfg["project_read_dirs"][proj_name] = [x for x in plist if x not in targets]
                 if not cfg["project_read_dirs"][proj_name]:
                     cfg["project_read_dirs"].pop(proj_name, None)
-                cfg["read_dirs"] = [x for x in cfg["read_dirs"] if x not in targets]
             collab.save_config(cfg, sdir)
             collab.append_stream(sdir, {"event": "config_updated", "project": proj_name})
-            eff = [str(p) for p in collab.effective_read_dirs(proj_name, cfg)]
+            eff = [str(p) for p in collab.effective_read_dirs(proj_name, cfg, workspace_root=self.server.root)]
             self._send_json(200, {"ok": True, "read_dirs": eff}, origin=origin or None)
             return
         self._send_json(404, {"error": "not found"}, origin=origin or None)

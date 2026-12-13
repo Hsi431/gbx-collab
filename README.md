@@ -22,11 +22,11 @@ Gemini Web / Mobile  ──(Official Custom MCP + OAuth 2.1)──▶  GemBridge
 - **Sticky Project Sessions (`--resume`)**: Saves each project's `conversation_id` in `.collab/session.json` so consecutive tickets automatically continue the same `agy` context (`session: continue` by default, with automatic fresh-session fallback if a saved ID expires).
 - **Live Streaming & Terminal Attach**: View tool calls in real time in the Chrome Side Panel (`Last-Event-ID` SSE) or terminal (`gbx collab watch`), and jump directly into the exact interactive `agy` session with `gbx collab attach <project>`.
 - **Host-Controlled Read-Only Reference Dirs**: Grant `agy` read-only access to legacy repos or notes outside `~/Gemini_Workspace` via `gbx collab allow-read <paths...>` or the Side Panel picker (stored in `~/.local/share/gbx/collab-config.json`, unreachable from inside a GemBridge container).
-- **Defense-in-Depth Sandboxing**:
-  - Relies on `agy --sandbox --disable-slash-commands` for OS-level isolation, strips `TMUX`/`TMUX_PANE`, jails `cwd` to the target project, and kills the entire process group on timeout.
-  - Explicitly denies `write_file` inside `.collab/` (preventing self-dispatch or state tampering) and scopes `brain/` reads strictly to the active `conversation_id`.
-  - `ask`/`review` modes allow only exact read-only commands (`git status`, `git diff --stat`, `git log`, `ls`, `rg`); `work` mode omits raw `bash`/`sh` and includes secondary `permissions.deny` guardrails as defense-in-depth.
-  - Wraps ticket bodies in random per-run nonce tags, rejects symlinks, enforces a 32 KiB limit, deduplicates via `O_EXCL` atomic claims, defers rate-limited tickets (`deferred`), and provides `gbx collab pause` / `resume`.
+- **Defense-in-Depth Sandboxing & Honest Threat Model**:
+  - Runs `agy --sandbox --disable-slash-commands` with `TMUX`/`TMUX_PANE` stripped, `cwd` jailed to the target project, and `killpg` process-group timeout cleanup + orphan PID/start-time verification on restart.
+  - When unprivileged `bwrap` user namespaces are supported on the host, wraps `agy` in a filesystem mask (`--tmpfs` over `~/.local/share/gbx`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gh`, browser profiles; `--ro-bind` over `.collab/` and `.git/`). If the host disables user namespaces, it falls back gracefully and reports the active isolation status in the Side Panel `···` menu. (Because `work` mode allows running build/test tools as your OS user, OS-level `bwrap` or a separate OS account is what protects same-user files; rule lists alone cannot stop arbitrary test code.)
+  - Explicitly denies `write_file` inside `.collab/` and `.git/`/`.gitattributes`, blocks `git config`, runs host `git status` snapshots with `-c core.fsmonitor=false -c core.hooksPath=/dev/null` and streaming size-capped hashing, scopes `brain/` reads strictly to the active `conversation_id`, and rejects ancestor/sensitive paths in `validate_allow_read_path`.
+  - Wraps ticket bodies in random per-run nonce tags, settles new files before claiming, rejects symlinks, enforces a 32 KiB limit, deduplicates via `O_EXCL`/locked claims, defers rate-limited tickets (`deferred`), and provides `gbx collab pause` / `resume`.
 
 ## Quickstart
 
