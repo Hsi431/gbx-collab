@@ -1,151 +1,85 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>GBX Collab — AGY 監控</title>
+  <title>GBX Collab — AGY</title>
   <link rel="stylesheet" href="panel.css">
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <span id="connDot" class="dot dot-off" title="連線狀態"></span>
-        <span class="brand-title">AGY 協作面板</span>
-      </div>
-      <div class="topbar-controls">
-        <select id="projectSelect" class="select" aria-label="選擇專案"></select>
-        <button id="pauseBtn" class="btn btn-sm" type="button">暫停</button>
+  <div class="app">
+    <header class="hd">
+      <span id="connDot" class="dot" title="daemon 連線狀態"></span>
+      <select id="projectSelect" class="proj-select" aria-label="選擇專案"></select>
+      <button id="convBtn" class="conv mono" type="button" aria-haspopup="menu" title="切換對話">尚無對話</button>
+      <button id="pauseBtn" class="ib" type="button">暫停</button>
+      <button id="moreBtn" class="ib" type="button" aria-haspopup="menu" aria-label="更多">···</button>
+
+      <div id="convMenu" class="menu hidden" role="menu"></div>
+      <div id="moreMenu" class="menu menu-right hidden" role="menu">
+        <button id="resetSessionBtn" type="button">重開新對話（清除續聊）</button>
+        <button id="copyAllowReadBtn" type="button">複製 allow-read 範例指令</button>
+        <div class="menu-sec">唯讀參考目錄</div>
+        <div id="readDirs" class="menu-note mono">尚未設定</div>
+        <details id="dirPickerBox" class="picker-box">
+          <summary>勾選本機唯讀資料夾</summary>
+          <input id="dirFilterInput" type="search" placeholder="篩選資料夾...">
+          <div id="dirPickerList" class="picker-list"></div>
+        </details>
       </div>
     </header>
 
-    <section id="offlineBanner" class="banner banner-warn hidden">
-      <div class="banner-text">本機 `gbx-collab` 尚未連線（127.0.0.1:18789）</div>
-      <button id="copyRestartBtn" class="btn btn-xs" type="button">複製重啟指令</button>
-    </section>
+    <div id="offlineBanner" class="banner hidden">
+      <span>本機 gbx-collab 未連線（127.0.0.1:18789）</span>
+      <button id="copyRestartBtn" type="button">複製重啟指令</button>
+    </div>
 
-    <section id="authBanner" class="card auth-card hidden">
-      <div class="auth-head">
-        <span class="approvals-title">需要本機 API 權杖驗證</span>
-        <button id="copyTokenCmdBtn" class="btn btn-xs" type="button">複製取得權杖指令</button>
+    <div id="authBanner" class="banner banner-auth hidden">
+      <div class="auth-top">
+        <span>需要本機存取權杖才能連線（僅第一次需貼上）</span>
+        <button id="copyTokenCmdBtn" type="button">複製取得指令</button>
       </div>
-      <div class="auth-hint">在主機終端執行 `gbx collab ui-token`，將顯示的權杖貼入下方一次即可。</div>
       <div class="auth-row">
-        <input id="authTokenInput" class="input mono" type="password" placeholder="貼上 ui-token…">
-        <button id="authSaveBtn" class="btn btn-primary btn-sm" type="button">儲存</button>
+        <input id="authTokenInput" class="auth-input mono" type="password" placeholder="貼上 gbx collab ui-token 輸出…">
+        <button id="authSaveBtn" class="auth-save" type="button">解鎖</button>
       </div>
-    </section>
+    </div>
 
-    <div id="toast" class="toast hidden"></div>
+    <div id="pausedBanner" class="banner hidden">
+      <span>已暫停自動接單，新工單會排隊等待。</span>
+    </div>
 
-    <section id="approvalsCard" class="card approvals-card hidden">
+    <section id="approvalsCard" class="approvals hidden" aria-live="polite">
       <div class="approvals-head">
-        <span class="approvals-title">待核准唯讀權限</span>
-        <span id="approvalsCount" class="pill pill-denied">0</span>
+        <span>權限請求（等待你核准）</span>
+        <span id="approvalsCount" class="apr-count mono">0</span>
       </div>
       <div id="approvalsList" class="approvals-list"></div>
     </section>
 
-    <section class="card" id="activeCard">
-      <div class="card-head">
-        <div class="card-title-row">
-          <span id="activePill" class="pill pill-idle">idle</span>
-          <span id="activeTicketId" class="mono ticket-id">尚無進行中工單</span>
-        </div>
-        <div class="telemetry mono">
-          <span id="activeMode" class="badge">-</span>
-          <span id="activeTimer">00:00</span>
-          <span id="activeTokens">-</span>
-        </div>
-      </div>
+    <main id="thread" class="thread" aria-live="polite">
+      <div class="empty">連線中…</div>
+    </main>
+    <button id="jumpBtn" class="jump hidden" type="button">↓ 最新</button>
+    <div id="toast" class="toast hidden" role="status"></div>
 
-      <div class="cid-row mono">
-        <span class="muted">對話</span>
-        <span id="sessionCid" class="cid-val">尚未建立</span>
-      </div>
-
-      <div class="btn-row">
-        <button id="copyAttachBtn" class="btn btn-primary btn-sm" type="button" disabled>複製接手 (agy -r)</button>
-        <button id="resetSessionBtn" class="btn btn-sm" type="button" disabled>重開新對話</button>
-      </div>
-
-      <div class="subhead">即時工具步驟</div>
-      <div id="stepFeed" class="step-feed">
-        <div class="empty-hint">等待 Gemini 寫入工單或選擇下方歷史工單…</div>
-      </div>
-    </section>
-
-    <details class="card composer" id="composerBox">
-      <summary class="composer-summary">快速派單 / 交接</summary>
-      <div class="composer-body">
-        <div class="form-grid">
-          <label class="field">
-            <span>對象</span>
-            <select id="compTo" class="select">
-              <option value="agy">agy（自動）</option>
-              <option value="gemini">gemini（提示）</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>模式</span>
-            <select id="compMode" class="select">
-              <option value="work">work</option>
-              <option value="review">review</option>
-              <option value="ask">ask</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>對話</span>
-            <select id="compSession" class="select">
-              <option value="continue">沿用</option>
-              <option value="new">新對話</option>
-            </select>
-          </label>
-        </div>
-        <textarea id="compBody" class="textarea" rows="3" placeholder="輸入任務內容…"></textarea>
-        <div class="composer-foot">
-          <button id="compSubmitBtn" class="btn btn-primary btn-sm" type="button">送出工單</button>
+    <footer class="cmp">
+      <div class="box">
+        <textarea id="compBody" rows="1" placeholder="派單給 agy，或交接給 Gemini…"></textarea>
+        <div class="row">
+          <button id="chip-to" class="chip" type="button" title="接收方"></button>
+          <button id="chip-mode" class="chip" type="button" title="模式：work 可改檔，review/ask 唯讀"></button>
+          <button id="chip-session" class="chip" type="button" title="沿用目前 agy 對話或開新對話"></button>
+          <button id="sendBtn" class="send" type="button" title="⌘/Ctrl + Enter">送出</button>
         </div>
       </div>
-    </details>
-
-    <section class="card" id="historyCard">
-      <div class="subhead">工單紀錄</div>
-      <div id="ticketList" class="ticket-list">
-        <div class="empty-hint">尚無工單紀錄</div>
+      <div class="hint">
+        <span id="hintLeft" class="mono"></span>
+        <button id="hintAction" type="button"></button>
       </div>
-
-      <div id="detailPane" class="detail-pane hidden">
-        <div class="detail-head">
-          <div class="tabs">
-            <button class="tab active" data-tab="response" type="button">回覆</button>
-            <button class="tab" data-tab="request" type="button">工單</button>
-            <button class="tab" data-tab="steps" type="button">步驟</button>
-          </div>
-          <button id="copyRespBtn" class="btn btn-xs" type="button">複製回覆</button>
-        </div>
-        <div id="changedBadges" class="badges-row"></div>
-        <pre id="detailContent" class="detail-pre mono"></pre>
-      </div>
-    </section>
-
-    <footer class="card readonly-strip">
-      <div class="readonly-head">
-        <span class="subhead-inline">唯讀參考目錄</span>
-        <button id="copyAllowReadBtn" class="btn btn-xs" type="button">複製 CLI 指令</button>
-      </div>
-      <div id="readDirsList" class="readonly-list mono">尚未設定</div>
-      <details id="dirPickerBox" class="dir-picker">
-        <summary class="dir-picker-summary">勾選本機資料夾（免打指令）</summary>
-        <div class="dir-picker-body">
-          <input id="dirFilterInput" class="input" type="search" placeholder="篩選資料夾名稱…">
-          <div id="dirPickerList" class="dir-picker-list">
-            <div class="empty-hint">展開以載入本機目錄…</div>
-          </div>
-        </div>
-      </details>
     </footer>
   </div>
+  <script src="md.js"></script>
   <script src="panel.js"></script>
 </body>
 </html>

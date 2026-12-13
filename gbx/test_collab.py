@@ -48,6 +48,17 @@ elif scenario == "denied_step":
     print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "tool_info": {"name": "run_command", "parameters": {"CommandLine": "sudo id"}, "error": {"message": "Permission denied for command(sudo)"}}}}))
     print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "step blocked", "denied_actions": []}}))
     sys.exit(0)
+elif scenario == "dup_steps":
+    print(json.dumps({"event": "init", "conversation_id": "cid-dup-0001"}), flush=True)
+    step = {"step_index": 1, "state": "running", "step_type": "tool", "tool_info": {"name": "view_file", "parameters": {"AbsolutePath": "src/a.ts"}}}
+    for _ in range(3):
+        print(json.dumps({"event": "step_update", "step_update": step}), flush=True)
+    step = dict(step, state="done", duration_seconds=0.3)
+    print(json.dumps({"event": "step_update", "step_update": step}), flush=True)
+    for _ in range(5):
+        print(json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "running", "step_type": "agent_response", "tool_name": "agent_response"}}), flush=True)
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "#### 標題\\n- 項目", "denied_actions": [], "usage": {"total_tokens": 7}}}), flush=True)
+    sys.exit(0)
 elif scenario == "denied_read":
     target_path = os.environ.get("FAKE_DENIED_PATH", "/tmp/missing")
     print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "tool_info": {"name": "read_file", "parameters": {"Path": target_path}, "error": {"message": f"Permission denied for read_file({target_path})"}}}}))
@@ -604,6 +615,82 @@ class TestCollab(unittest.TestCase):
         id1, _ = collab.submit_ticket(self.proj, to="gemini", sender="agy", mode="ask", body="中文測試一")
         id2, _ = collab.submit_ticket(self.proj, to="gemini", sender="agy", mode="ask", body="中文測試二")
         self.assertNotEqual(id1, id2)
+
+    def test_step_dedup_and_thread_api(self):
+        self._write_ticket("d-1.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\n去重測試\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "dup_steps"}):
+            self.assertEqual(collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy)), 1)
+
+        st = json.loads((self.proj / ".collab/status/d-1.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["state"], "done")
+        self.assertEqual(st["steps_count"], 1)
+        self.assertEqual(st["response_text"], "#### 標題\n- 項目")
+        self.assertEqual(st["from"], "gemini")
+        log_text = (self.proj / ".collab/logs/d-1.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(len(log_text.splitlines()), 2)
+        self.assertNotIn("agent_response", log_text)
+        stream_text = (self.state / "collab-stream.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(stream_text.count('"event":"agy_thinking"'), 1)
+        self.assertEqual(stream_text.count('"event":"agy_step"'), 2)
+
+        steps = collab_ui._read_steps(self.proj / ".collab", "d-1")
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["state"], "done")
+
+        legacy = [{"step_index": 11, "tool_name": "agent_response"}] * 7 + [
+            {"step_index": 3, "tool_name": "view_file", "state": "running", "denied": True},
+            {"step_index": 3, "tool_name": "view_file", "state": "done", "denied": False},
+        ]
+        merged = collab.dedupe_steps(legacy)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["state"], "done")
+        self.assertTrue(merged[0]["denied"])
+
+        httpd, _ = collab_ui.start_server(root=self.root, state_dir=self.state, port=0)
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        tok = httpd.ui_token
+
+        with self.assertRaises(urllib.error.HTTPError) as unauth_ctx:
+            urllib.request.urlopen(base_url + "/api/thread?project=demo&cid=cid-dup-0001")
+        self.assertEqual(unauth_ctx.exception.code, 401)
+
+        def get(path):
+            req = urllib.request.Request(base_url + path, headers={"Authorization": f"Bearer {tok}"})
+            with urllib.request.urlopen(req) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        thread = get("/api/thread?project=demo&cid=cid-dup-0001")
+        self.assertEqual(thread["current_cid"], "cid-dup-0001")
+        self.assertEqual(len(thread["items"]), 1)
+        item = thread["items"][0]
+        self.assertEqual(item["request_body"], "去重測試")
+        self.assertEqual(item["response_body"], "#### 標題\n- 項目")
+        self.assertEqual(len(item["steps"]), 1)
+
+        self._write_ticket("d-2.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\n排隊中\n")
+        thread = get("/api/thread?project=demo&cid=cid-dup-0001")
+        self.assertEqual([i["id"] for i in thread["items"]], ["d-1", "d-2"])
+        self.assertEqual(thread["items"][1]["state"], "pending")
+        self.assertEqual(thread["items"][1]["response_body"], "")
+
+        state = get("/api/state")
+        proj = state["projects"][0]
+        self.assertEqual(proj["conversations"][0]["cid"], "cid-dup-0001")
+        self.assertEqual(proj["conversations"][0]["title"], "去重測試")
+        self.assertEqual(proj["unbound_count"], 1)
+        self.assertTrue(all("response_text" not in t for t in proj["tickets"]))
+
+        bad_req = urllib.request.Request(
+            base_url + "/api/thread?project=demo&cid=../../etc",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(bad_req)
+        self.assertEqual(ctx.exception.code, 400)
+
+        with urllib.request.urlopen(base_url + "/md.js") as resp:
+            self.assertIn(b"GbxMarkdown", resp.read())
 
 
 if __name__ == "__main__":

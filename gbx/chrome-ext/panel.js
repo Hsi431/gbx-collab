@@ -1,76 +1,157 @@
+// GBX Collab side panel — conversation-thread view with Bearer auth, approvals, and host folder picker.
+// Data: /api/state, /api/thread, /api/browse, /api/stream (SSE). All text is rendered via textContent or md.js (DOM-only).
 (() => {
-  const API = window.location.protocol.startsWith("http")
-    ? window.location.origin
-    : "http://127.0.0.1:18789";
+  const API = location.protocol.startsWith("http") ? location.origin : "http://127.0.0.1:18789";
+  const UNBOUND = "__unbound__";
+  const $ = (id) => document.getElementById(id);
+  const h = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  };
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem("gbx." + k); return v == null ? d : v; } catch { return d; } },
+    set(k, v) { try { localStorage.setItem("gbx." + k, v); } catch { /* ignore */ } },
+  };
 
-  const el = (id) => document.getElementById(id);
   let uiToken = "";
-  try { uiToken = localStorage.getItem("gbx_ui_token") || ""; } catch {}
+  try { uiToken = localStorage.getItem("gbx_ui_token") || ""; } catch { /* ignore */ }
+
   let stateData = null;
-  let currentProject = "";
-  let selectedTicketId = "";
-  let detailData = null;
-  let activeTab = "response";
-  let liveSteps = [];
+  let project = store.get("project", "");
+  let cid = "";
+  let follow = true;
+  let thread = null;
+  let threadKey = "";
+  let threadSig = "";
+  let forceBottom = true;
+  let stateTimer = null;
+  let toastTimer = null;
+  let es = null;
   let browseDirs = [];
   let seenApprovalIds = new Set();
   let approvalsInitialized = false;
-  let es = null;
-  let toastTimer = null;
-  let refreshDebounce = null;
+  const openWork = new Set();
+  const openAsk = new Set();
+  const openFiles = new Set();
+  const thinking = new Set();
 
+  // ---------- small helpers ----------
+  function toast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add("hidden"), 2400);
+  }
+  async function copy(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(label || "已複製");
+    } catch {
+      toast("剪貼簿權限受限，請手動複製");
+    }
+  }
   function showAuthNeeded() {
-    el("authBanner").classList.remove("hidden");
-    el("connDot").className = "dot dot-off";
+    $("offlineBanner").classList.add("hidden");
+    $("authBanner").classList.remove("hidden");
+    $("connDot").className = "dot";
+    if (!thread) {
+      const box = $("thread");
+      box.textContent = "";
+      box.append(h("div", "empty", "請先在上方貼上本機存取權杖。\n在終端機執行 gbx collab ui-token 即可取得。"));
+    }
     if (es) {
       es.close();
       es = null;
     }
   }
-
-  function apiFetch(path, opts = {}) {
-    const headers = Object.assign({}, opts.headers || {});
+  async function api(path, opts = {}) {
+    const headers = { ...(opts.headers || {}) };
     if (uiToken) headers["Authorization"] = `Bearer ${uiToken}`;
-    return fetch(`${API}${path}`, Object.assign({}, opts, { headers }));
-  }
-
-  function scheduleRefresh() {
-    if (refreshDebounce) return;
-    refreshDebounce = setTimeout(() => {
-      refreshDebounce = null;
-      refreshState();
-    }, 250);
-  }
-
-  function shQuote(s) {
-    return "'" + String(s).replace(/'/g, "'\\''") + "'";
-  }
-
-  function showToast(msg) {
-    const t = el("toast");
-    t.textContent = msg;
-    t.classList.remove("hidden");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.add("hidden"), 2500);
-  }
-
-  async function copyText(text, label) {
-    try {
-      await navigator.clipboard.writeText(text);
-      showToast(label || "已複製");
-    } catch {
-      showToast("剪貼簿權限受限，請手動複製");
+    const res = await fetch(API + path, { cache: "no-store", ...opts, headers });
+    if (res.status === 401) {
+      showAuthNeeded();
+      const err = new Error("需要存取權杖");
+      err.auth = true;
+      throw err;
     }
+    let data = null;
+    try { data = await res.json(); } catch { /* empty body */ }
+    if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+    return data;
+  }
+  const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+  const shortCid = (c) => (c ? c.slice(0, 8) : "");
+  const toggleSet = (set, k) => (set.has(k) ? set.delete(k) : set.add(k));
+  const who = (a) => ({ human: "你", gemini: "Gemini", agy: "agy" }[a] || a || "-");
+  const pad = (n) => String(n).padStart(2, "0");
+
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    if (m < 60) return `${m}m${pad(sec % 60)}s`;
+    return `${Math.floor(m / 60)}h${pad(m % 60)}m`;
+  }
+  const fmtClock = (sec) => `${pad(Math.floor(sec / 60))}:${pad(Math.floor(sec % 60))}`;
+  function elapsed(item) {
+    const s = Date.parse(item.started_at || "");
+    if (Number.isNaN(s)) return null;
+    const e = item.finished_at ? Date.parse(item.finished_at) : Date.now();
+    return Math.max(0, (e - s) / 1000);
+  }
+  function fmtTok(u) {
+    const n = u && u.total_tokens;
+    if (typeof n !== "number") return "";
+    return n >= 1000 ? `${(n / 1000).toFixed(1)}k tok` : `${n} tok`;
+  }
+  function dayLabel(ms) {
+    if (Number.isNaN(ms)) return "";
+    const d = new Date(ms);
+    const now = new Date();
+    const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (d.toDateString() === now.toDateString()) return `今天 ${hm}`;
+    const y = new Date(now);
+    y.setDate(now.getDate() - 1);
+    if (d.toDateString() === y.toDateString()) return `昨天 ${hm}`;
+    return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
   }
 
+  // ---------- tool names -> verbs ----------
+  const VERBS = [
+    [/(view|read|open)_?file|read_?url|\bcat\b|^read/i, "讀取"],
+    [/list_?dir|^ls\b|^list/i, "列出"],
+    [/grep|search|find/i, "搜尋"],
+    [/write|edit|replace|create_?file|patch|apply|delete_?file/i, "寫入"],
+    [/command|bash|shell|exec|terminal|^run/i, "執行"],
+    [/browser|url|web|fetch|http/i, "瀏覽"],
+  ];
+  function verbOf(step) {
+    if (step.denied) return "被拒";
+    const n = String(step.tool_name || step.step_type || "");
+    for (const [re, v] of VERBS) if (re.test(n)) return v;
+    return n.replace(/^CORTEX_STEP_TYPE_/, "").toLowerCase().slice(0, 10) || "步驟";
+  }
+  function relPath(t) {
+    if (!t) return "";
+    if (stateData && project) {
+      const pre = `${stateData.root}/${project}/`;
+      if (t.startsWith(pre)) return t.slice(pre.length);
+    }
+    return t;
+  }
+  const isRunningState = (s) => /run|progress|pending|start/i.test(String(s || ""));
+
+  // ---------- notifications, approvals & folder picker ----------
   function updateBadge(count) {
     if (typeof chrome === "undefined" || !chrome.action || !chrome.action.setBadgeText) return;
     chrome.action.setBadgeText({ text: count > 0 ? String(count) : "" }).catch(() => {});
     if (count > 0 && chrome.action.setBadgeBackgroundColor) {
-      chrome.action.setBadgeBackgroundColor({ color: "#e37400" }).catch(() => {});
+      chrome.action.setBadgeBackgroundColor({ color: "#e2a84b" }).catch(() => {});
     }
   }
-
   function notifyApproval(item) {
     if (typeof chrome === "undefined" || !chrome.notifications || !chrome.notifications.create) return;
     chrome.notifications.create(`apr-${item.id}`, {
@@ -79,10 +160,9 @@
       message: `${item.target}\n${item.reason || "請在側邊欄核准或拒絕"}`,
     }).catch(() => {});
   }
-
   function renderApprovals() {
-    const card = el("approvalsCard");
-    const list = el("approvalsList");
+    const card = $("approvalsCard");
+    const list = $("approvalsList");
     const items = (stateData && stateData.approvals) || [];
     updateBadge(items.length);
 
@@ -100,360 +180,543 @@
       list.textContent = "";
       return;
     }
-
     card.classList.remove("hidden");
-    el("approvalsCount").textContent = String(items.length);
+    $("approvalsCount").textContent = String(items.length);
     list.textContent = "";
     for (const item of items) {
-      const row = document.createElement("div");
-      row.className = "approval-item";
+      const row = h("div", "apr-item");
+      const meta = h("div", "apr-meta mono");
+      meta.append(h("span", null, item.project || "-"), h("span", null, item.ticket_id || "-"));
+      const target = h("div", "apr-target mono", item.target || "");
+      const reason = h("div", "apr-reason", item.reason || "請求唯讀外部目錄");
+      const actions = h("div", "apr-actions");
 
-      const meta = document.createElement("div");
-      meta.className = "approval-meta mono";
-      const projSpan = document.createElement("span");
-      projSpan.textContent = item.project || "-";
-      const tidSpan = document.createElement("span");
-      tidSpan.textContent = item.ticket_id || "-";
-      meta.append(projSpan, tidSpan);
+      const bRetry = h("button", "btn-xs btn-amber", "開放並重跑");
+      bRetry.type = "button";
+      bRetry.onclick = () => handleApproval(item.id, "approve", true);
+      const bAllow = h("button", "btn-xs btn-primary", "僅開放");
+      bAllow.type = "button";
+      bAllow.onclick = () => handleApproval(item.id, "approve", false);
+      const bDeny = h("button", "btn-xs btn-danger-ghost", "拒絕");
+      bDeny.type = "button";
+      bDeny.onclick = () => handleApproval(item.id, "deny", false);
 
-      const target = document.createElement("div");
-      target.className = "approval-target mono";
-      target.textContent = item.target || "";
-
-      const reason = document.createElement("div");
-      reason.className = "approval-reason";
-      reason.textContent = item.reason || "請求唯讀外部目錄";
-
-      const actions = document.createElement("div");
-      actions.className = "approval-actions";
-
-      const btnRetry = document.createElement("button");
-      btnRetry.type = "button";
-      btnRetry.className = "btn btn-xs btn-amber";
-      btnRetry.textContent = "開放並重跑";
-      btnRetry.addEventListener("click", () => handleApproval(item.id, "approve", true));
-
-      const btnAllow = document.createElement("button");
-      btnAllow.type = "button";
-      btnAllow.className = "btn btn-xs btn-primary";
-      btnAllow.textContent = "僅開放";
-      btnAllow.addEventListener("click", () => handleApproval(item.id, "approve", false));
-
-      const btnDeny = document.createElement("button");
-      btnDeny.type = "button";
-      btnDeny.className = "btn btn-xs btn-danger-ghost";
-      btnDeny.textContent = "拒絕";
-      btnDeny.addEventListener("click", () => handleApproval(item.id, "deny", false));
-
-      actions.append(btnRetry, btnAllow, btnDeny);
+      actions.append(bRetry, bAllow, bDeny);
       row.append(meta, target, reason, actions);
-      list.appendChild(row);
+      list.append(row);
     }
   }
-
   async function handleApproval(id, action, retry) {
-    const res = await apiFetch("/api/approve", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, action, retry }),
-    });
-    if (res.status === 401) { showAuthNeeded(); return; }
-    const data = await res.json();
-    if (!res.ok) {
-      showToast(data.error || "處理核准失敗");
-      return;
+    try {
+      await api("/api/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, action, retry }),
+      });
+      toast(action === "approve" ? (retry ? "已開放並排入重跑" : "已開放唯讀權限") : "已拒絕請求");
+      await refreshState();
+      if ($("dirPickerBox").open) await loadBrowseDirs();
+    } catch (e) {
+      if (!e.auth) toast(e.message || "處理核准失敗");
     }
-    showToast(action === "approve" ? (retry ? "已開放並排入重跑" : "已開放唯讀權限") : "已拒絕請求");
-    await refreshState();
-    if (el("dirPickerBox").open) await loadBrowseDirs();
   }
-
   async function toggleReadDir(projName, dirPath, add) {
-    const res = await apiFetch("/api/read-dirs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project: projName, action: add ? "add" : "remove", path: dirPath }),
-    });
-    if (res.status === 401) { showAuthNeeded(); return; }
-    const data = await res.json();
-    if (!res.ok) {
-      showToast(data.error || "更新目錄失敗");
-      return;
+    try {
+      await api("/api/read-dirs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project: projName, action: add ? "add" : "remove", path: dirPath }),
+      });
+      toast(add ? "已開放唯讀目錄" : "已移除唯讀目錄");
+      await refreshState();
+      if ($("dirPickerBox").open) await loadBrowseDirs();
+    } catch (e) {
+      if (!e.auth) toast(e.message || "更新目錄失敗");
     }
-    showToast(add ? "已開放唯讀目錄" : "已移除唯讀目錄");
-    await refreshState();
-    if (el("dirPickerBox").open) await loadBrowseDirs();
   }
-
   function renderDirPicker() {
-    const list = el("dirPickerList");
-    const proj = getProject();
-    const filter = (el("dirFilterInput").value || "").trim().toLowerCase();
+    const list = $("dirPickerList");
+    const proj = getProj();
+    const filter = ($("dirFilterInput").value || "").trim().toLowerCase();
     list.textContent = "";
     const filtered = browseDirs.filter((d) => !filter || d.name.toLowerCase().includes(filter) || d.path.toLowerCase().includes(filter));
     if (!filtered.length) {
-      const hint = document.createElement("div");
-      hint.className = "empty-hint";
-      hint.textContent = browseDirs.length ? "沒有符合篩選的資料夾" : "無可勾選資料夾";
-      list.appendChild(hint);
+      list.append(h("div", "menu-note", browseDirs.length ? "沒有符合篩選的資料夾" : "無可勾選資料夾"));
       return;
     }
     for (const d of filtered) {
-      const label = document.createElement("label");
-      label.className = "dir-row";
-      const left = document.createElement("span");
-      left.className = "dir-row-left";
+      const label = h("label", "dir-row");
+      const left = h("span", "dir-left");
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.checked = !!d.enabled;
-      cb.addEventListener("change", () => proj && toggleReadDir(proj.name, d.path, cb.checked));
-      const name = document.createElement("span");
-      name.className = "dir-name mono";
-      name.textContent = d.name;
+      cb.onchange = () => proj && toggleReadDir(proj.name, d.path, cb.checked);
+      const name = h("span", "dir-name mono", d.name);
       name.title = d.path;
       left.append(cb, name);
-      const stateTag = document.createElement("span");
-      stateTag.className = "muted mono";
-      stateTag.textContent = d.enabled ? "已開放" : "";
-      label.append(left, stateTag);
-      list.appendChild(label);
+      label.append(left, h("span", "dir-tag mono", d.enabled ? "已開放" : ""));
+      list.append(label);
     }
   }
-
   async function loadBrowseDirs() {
-    const proj = getProject();
+    const proj = getProj();
     if (!proj) return;
     try {
-      const res = await apiFetch(`/api/browse?project=${encodeURIComponent(proj.name)}`, { cache: "no-store" });
-      if (res.status === 401) { showAuthNeeded(); return; }
-      if (!res.ok) return;
-      const data = await res.json();
+      const data = await api(`/api/browse?project=${encodeURIComponent(proj.name)}`);
       browseDirs = data.dirs || [];
       renderDirPicker();
-    } catch {
-      // handled by offline banner
-    }
+    } catch { /* auth/offline handled cleanly */ }
   }
 
-  function formatElapsed(isoStart, isoEnd) {
-    if (!isoStart) return "00:00";
-    const s = Date.parse(isoStart);
-    if (Number.isNaN(s)) return "00:00";
-    const e = isoEnd ? Date.parse(isoEnd) : Date.now();
-    const sec = Math.max(0, Math.floor((e - s) / 1000));
-    const m = String(Math.floor(sec / 60)).padStart(2, "0");
-    const r = String(sec % 60).padStart(2, "0");
-    return `${m}:${r}`;
+  // ---------- connection / header ----------
+  function getProj() {
+    if (!stateData) return null;
+    return stateData.projects.find((p) => p.name === project) || null;
+  }
+  function setOnline(ok) {
+    $("offlineBanner").classList.toggle("hidden", ok);
+    if (ok) $("authBanner").classList.add("hidden");
+    const busy = ok && thread && thread.items.some((i) => i.state === "running");
+    $("connDot").className = "dot" + (ok ? (busy ? " busy" : " on") : "");
   }
 
-  function pillClass(state) {
-    const valid = ["idle", "pending", "deferred", "running", "done", "denied", "failed", "rejected"];
-    return "pill pill-" + (valid.includes(state) ? state : "idle");
-  }
-
-  function getProject() {
-    if (!stateData || !stateData.projects.length) return null;
-    return stateData.projects.find((p) => p.name === currentProject) || stateData.projects[0];
-  }
-
-  function renderSteps(steps) {
-    const feed = el("stepFeed");
-    feed.textContent = "";
-    if (!steps || !steps.length) {
-      const hint = document.createElement("div");
-      hint.className = "empty-hint";
-      hint.textContent = "尚無工具步驟紀錄";
-      feed.appendChild(hint);
-      return;
-    }
-    for (const s of steps.slice(-25)) {
-      const row = document.createElement("div");
-      row.className = "step-row mono" + (s.denied ? " step-denied" : "");
-      const main = document.createElement("span");
-      main.className = "step-main";
-      const icon = s.denied ? "⚠️" : "⚙️";
-      const idx = s.step_index != null ? `#${s.step_index} ` : "";
-      const tgt = s.target ? ` ${s.target}` : "";
-      main.textContent = `${icon} ${idx}${s.tool_name || s.step_type || "step"}${tgt}`;
-      main.title = main.textContent;
-      const dur = document.createElement("span");
-      dur.className = "step-dur";
-      dur.textContent = typeof s.duration_seconds === "number" ? `${s.duration_seconds.toFixed(1)}s` : "";
-      row.append(main, dur);
-      feed.appendChild(row);
-    }
-    feed.scrollTop = feed.scrollHeight;
-  }
-
-  function renderDetail() {
-    const pane = el("detailPane");
-    if (!detailData) {
-      pane.classList.add("hidden");
-      return;
-    }
-    pane.classList.remove("hidden");
-    const badges = el("changedBadges");
-    badges.textContent = "";
-    const changed = (detailData.status && detailData.status.changed_files) || [];
-    for (const f of changed) {
-      const b = document.createElement("span");
-      b.className = "badge mono";
-      b.textContent = f;
-      badges.appendChild(b);
-    }
-    const pre = el("detailContent");
-    if (activeTab === "response") {
-      pre.textContent = detailData.response || "(尚無回覆)";
-    } else if (activeTab === "request") {
-      pre.textContent = detailData.request || "(無工單內容)";
-    } else {
-      const lines = (detailData.steps || []).map((s) =>
-        `${s.denied ? "[DENIED]" : "[STEP]"} #${s.step_index ?? "-"} ${s.tool_name || ""} ${s.target || ""}`
-      );
-      pre.textContent = lines.length ? lines.join("\n") : "(無步驟紀錄)";
-    }
-  }
-
-  async function selectTicket(projName, tid) {
-    selectedTicketId = tid;
-    try {
-      const res = await apiFetch(`/api/ticket?project=${encodeURIComponent(projName)}&id=${encodeURIComponent(tid)}`);
-      if (res.status === 401) { showAuthNeeded(); return; }
-      if (!res.ok) return;
-      detailData = await res.json();
-      liveSteps = detailData.steps || [];
-      renderSteps(liveSteps);
-      renderState();
-      renderDetail();
-    } catch {
-      // offline handled by banner
-    }
-  }
-
-  function renderState() {
+  let lastProjNames = "";
+  function renderHeader() {
     if (!stateData) return;
-    el("offlineBanner").classList.add("hidden");
-    el("authBanner").classList.add("hidden");
-    el("connDot").className = "dot dot-on";
     renderApprovals();
-
-    const pauseBtn = el("pauseBtn");
-    pauseBtn.textContent = stateData.paused ? "恢復接單" : "暫停";
-    pauseBtn.className = stateData.paused ? "btn btn-sm btn-primary" : "btn btn-sm";
-
-    const sel = el("projectSelect");
     const names = stateData.projects.map((p) => p.name);
-    if (!names.includes(currentProject)) currentProject = names[0] || "";
-    sel.textContent = "";
-    for (const n of names) {
-      const opt = document.createElement("option");
-      opt.value = n;
-      opt.textContent = n;
-      if (n === currentProject) opt.selected = true;
-      sel.appendChild(opt);
+    const sel = $("projectSelect");
+    if (names.join("\n") !== lastProjNames) {
+      lastProjNames = names.join("\n");
+      sel.textContent = "";
+      for (const n of names) sel.append(new Option(n, n));
     }
+    sel.value = project;
 
-    const proj = getProject();
-    if (!proj) return;
-
-    const latest = proj.tickets.find((t) => t.state === "running") || proj.tickets[0] || null;
-    const activeTicket = (selectedTicketId && proj.tickets.find((t) => t.id === selectedTicketId)) || latest;
-
-    if (activeTicket) {
-      el("activePill").className = pillClass(activeTicket.state);
-      el("activePill").textContent = activeTicket.state;
-      el("activeTicketId").textContent = activeTicket.id;
-      el("activeMode").textContent = activeTicket.mode || "-";
-      el("activeTimer").textContent = formatElapsed(activeTicket.started_at, activeTicket.finished_at);
-      const tok = activeTicket.usage && activeTicket.usage.total_tokens;
-      el("activeTokens").textContent = tok ? `${tok} tok` : "-";
-      if (activeTicket.recent_steps && activeTicket.recent_steps.length && !liveSteps.length) {
-        liveSteps = activeTicket.recent_steps;
-      }
+    const proj = getProj();
+    const convs = (proj && proj.conversations) || [];
+    const cur = (proj && proj.session && proj.session.conversation_id) || "";
+    const btn = $("convBtn");
+    btn.classList.toggle("past", !follow);
+    if (cid === UNBOUND) {
+      btn.textContent = `未綁定工單 · ${(proj && proj.unbound_count) || 0} 張 ▾`;
+    } else if (cid) {
+      const c = convs.find((x) => x.cid === cid);
+      btn.textContent = `${follow || cid === cur ? "對話" : "歷史對話"} ${shortCid(cid)} · ${c ? c.count : 0} 張工單 ▾`;
     } else {
-      el("activePill").className = pillClass("idle");
-      el("activePill").textContent = "idle";
-      el("activeTicketId").textContent = "尚無工單";
-      el("activeMode").textContent = "-";
-      el("activeTimer").textContent = "00:00";
-      el("activeTokens").textContent = "-";
+      btn.textContent = "新對話 ▾";
     }
 
-    const cid = (proj.session && proj.session.conversation_id) || (activeTicket && activeTicket.conversation_id) || "";
-    el("sessionCid").textContent = cid || "尚未建立";
-    el("copyAttachBtn").disabled = !cid;
-    el("resetSessionBtn").disabled = !cid;
+    const paused = !!stateData.paused;
+    const pb = $("pauseBtn");
+    pb.textContent = paused ? "恢復" : "暫停";
+    pb.classList.toggle("on", paused);
+    $("pausedBanner").classList.toggle("hidden", !paused);
 
-    const listEl = el("ticketList");
-    listEl.textContent = "";
-    if (!proj.tickets.length) {
-      const hint = document.createElement("div");
-      hint.className = "empty-hint";
-      hint.textContent = "此專案尚無工單";
-      listEl.appendChild(hint);
-    } else {
-      for (const t of proj.tickets) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "ticket-item" + (t.id === selectedTicketId ? " selected" : "");
-        const left = document.createElement("span");
-        left.className = "ticket-item-left";
-        const pill = document.createElement("span");
-        pill.className = pillClass(t.state);
-        pill.textContent = t.state;
-        const name = document.createElement("span");
-        name.className = "ticket-id mono";
-        name.textContent = t.id;
-        left.append(pill, name);
-        const mode = document.createElement("span");
-        mode.className = "muted mono";
-        mode.textContent = `${t.to || "-"}:${t.mode || "-"}`;
-        btn.append(left, mode);
-        btn.addEventListener("click", () => selectTicket(proj.name, t.id));
-        listEl.appendChild(btn);
-      }
-    }
-
-    const rlist = el("readDirsList");
-    rlist.textContent = "";
-    if (proj.read_dirs && proj.read_dirs.length) {
+    $("resetSessionBtn").disabled = !cur;
+    const rd = $("readDirs");
+    rd.textContent = "";
+    if (proj && proj.read_dirs && proj.read_dirs.length) {
       for (const dir of proj.read_dirs) {
-        const b = document.createElement("span");
-        b.className = "badge badge-removable";
-        const txt = document.createElement("span");
-        txt.className = "badge-text";
-        txt.textContent = dir;
+        const chip = h("span", "rdir-chip");
+        const txt = h("span", "rdir-text", dir);
         txt.title = dir;
-        const rm = document.createElement("button");
+        const rm = h("button", "rdir-x", "×");
         rm.type = "button";
-        rm.className = "badge-x";
         rm.title = "移除唯讀權限";
-        rm.textContent = "×";
-        rm.addEventListener("click", () => toggleReadDir(proj.name, dir, false));
-        b.append(txt, rm);
-        rlist.appendChild(b);
+        rm.onclick = () => toggleReadDir(proj.name, dir, false);
+        chip.append(txt, rm);
+        rd.append(chip);
       }
     } else {
-      rlist.textContent = "尚未設定（點下方勾選資料夾即可開放）";
+      rd.textContent = "尚未設定（點下方勾選資料夾即可開放）";
     }
-
-    renderSteps(liveSteps);
+    renderHint();
   }
 
+  function renderHint() {
+    const left = $("hintLeft");
+    const act = $("hintAction");
+    if (!follow) {
+      left.textContent = "正在看歷史對話，送出的工單會進入目前對話";
+      act.textContent = "回到目前對話";
+      act.disabled = false;
+      act.onclick = () => selectCid(null);
+      return;
+    }
+    const real = cid && cid !== UNBOUND ? cid : "";
+    left.textContent = real ? real : "下一張 agy 工單會建立新對話";
+    left.title = real;
+    act.textContent = "複製接手指令";
+    act.disabled = !real;
+    act.onclick = () => {
+      if (!real || !stateData) return;
+      copy(`cd ${shq(stateData.root + "/" + project)} && agy -r ${shq(real)}`, "已複製接手指令");
+    };
+  }
+
+  // ---------- menus ----------
+  function closeMenus() {
+    for (const id of ["convMenu", "moreMenu"]) $(id).classList.add("hidden");
+  }
+  function toggleMenu(id) {
+    const m = $(id);
+    const willOpen = m.classList.contains("hidden");
+    closeMenus();
+    if (willOpen) m.classList.remove("hidden");
+  }
+  function buildConvMenu() {
+    const menu = $("convMenu");
+    menu.textContent = "";
+    const proj = getProj();
+    if (!proj) return;
+    const cur = (proj.session && proj.session.conversation_id) || "";
+    const convs = proj.conversations || [];
+    if (!convs.length && !proj.unbound_count) menu.append(h("div", "menu-note", "尚無對話紀錄"));
+    for (const c of convs) {
+      const b = h("button", c.cid === cid ? "active" : "");
+      b.type = "button";
+      const top = h("div", "mi-top");
+      top.append(h("span", "mono", shortCid(c.cid)), h("span", "mi-meta", `${c.count} 張 · ${dayLabel(Date.parse(c.last_at || ""))}`));
+      if (c.cid === cur) top.append(h("span", "tag", "目前"));
+      b.append(top, h("div", "mi-title", c.title || "(無標題)"));
+      b.onclick = () => selectCid(c.cid === cur ? null : c.cid);
+      menu.append(b);
+    }
+    if (proj.unbound_count) {
+      const b = h("button", cid === UNBOUND ? "active" : "");
+      b.type = "button";
+      const top = h("div", "mi-top");
+      top.append(h("span", null, "未綁定工單"), h("span", "mi-meta", `${proj.unbound_count} 張`));
+      b.append(top, h("div", "mi-title", "被拒、交接給 Gemini 或尚未啟動 agy 的工單"));
+      b.onclick = () => selectCid(UNBOUND);
+      menu.append(b);
+    }
+  }
+  function selectCid(c) {
+    closeMenus();
+    if (c === null) {
+      follow = true;
+      const proj = getProj();
+      cid = (proj && proj.session && proj.session.conversation_id) || (proj && proj.conversations[0] && proj.conversations[0].cid) || "";
+    } else {
+      follow = false;
+      cid = c;
+    }
+    forceBottom = true;
+    renderHeader();
+    refreshThread();
+  }
+
+  // ---------- thread rendering ----------
+  function workBlock(item, steps) {
+    const wrap = h("div", "work" + (openWork.has(item.id) ? " open" : ""));
+    const btn = h("button", "work-btn");
+    btn.type = "button";
+    const parts = [];
+    if (item.state === "running") parts.push(`${steps.length} 個步驟`);
+    else {
+      const sec = elapsed(item);
+      if (sec != null) parts.push(`工作了 ${fmtDur(sec)}`);
+    }
+    const counts = new Map();
+    let denied = 0;
+    for (const s of steps) {
+      if (s.denied) { denied++; continue; }
+      const v = verbOf(s);
+      counts.set(v, (counts.get(v) || 0) + 1);
+    }
+    if (item.state !== "running") for (const [v, n] of counts) parts.push(`${v} ${n}`);
+    denied = Math.max(denied, item.denied_count || 0);
+
+    if (steps.length) btn.append(h("span", "chev"));
+    btn.append(h("span", "work-txt", parts.join(" · ") || "已完成"));
+    if (denied) btn.append(h("span", "warn", `· ${denied} 個被拒`));
+    if (!steps.length) btn.disabled = true;
+    btn.onclick = () => { toggleSet(openWork, item.id); rerender(item.id); };
+    wrap.append(btn);
+
+    if (steps.length) {
+      const list = h("div", "steps mono");
+      for (const s of steps) {
+        const row = h("div", "st" + (s.denied ? " deny" : isRunningState(s.state) ? " running" : ""));
+        const target = relPath(s.target) || s.tool_name || s.step_type || "";
+        row.append(h("span", "v", verbOf(s)), h("span", "t", s.denied && s.error ? `${target}（${s.error}）` : target));
+        row.lastChild.title = s.target || "";
+        row.append(h("span", "d", typeof s.duration_seconds === "number" ? `${s.duration_seconds.toFixed(1)}s` : ""));
+        list.append(row);
+      }
+      wrap.append(list);
+    }
+    return wrap;
+  }
+
+  function liveRow(item, text, running) {
+    const row = h("div", "live");
+    row.append(h("span", "pulse" + (running ? "" : " idle")));
+    if (running) {
+      const clock = h("span", "clock", fmtClock(elapsed(item) || 0));
+      if (item.started_at) clock.dataset.start = item.started_at;
+      row.append(h("span", null, "執行中"), clock);
+      row.append(h("span", "cur mono", `· ${text}`));
+    } else {
+      row.append(h("span", "cur", text));
+    }
+    return row;
+  }
+
+  function answer(item) {
+    const div = h("div", "ans");
+    div.append(window.GbxMarkdown.render(item.response_body));
+    return div;
+  }
+
+  function footer(item, turn) {
+    const foot = h("div", "foot");
+    const tok = fmtTok(item.usage);
+    if (tok) foot.append(h("span", null, tok));
+    const files = item.changed_files || [];
+    if (files.length) {
+      const b = h("button", null, `${files.length} 個檔案變更${openFiles.has(item.id) ? " ▴" : " ▾"}`);
+      b.type = "button";
+      b.onclick = () => { toggleSet(openFiles, item.id); rerender(item.id); };
+      foot.append(b);
+    } else if (item.mode === "work") {
+      foot.append(h("span", null, "無檔案變更"));
+    }
+    if (item.state === "denied") foot.append(h("span", "warn", "部分動作被拒"));
+    if (item.response_body) {
+      const c = h("button", null, "複製回覆");
+      c.type = "button";
+      c.onclick = () => copy(item.response_body, "已複製回覆");
+      foot.append(c);
+    }
+    const idb = h("button", null, "複製 ID");
+    idb.type = "button";
+    idb.onclick = () => copy(item.id, "已複製工單 ID");
+    foot.append(idb);
+    turn.append(foot);
+    if (files.length && openFiles.has(item.id)) {
+      const box = h("div", "files");
+      for (const f of files) box.append(h("span", "file", f));
+      turn.append(box);
+    }
+  }
+
+  function renderTurn(item) {
+    const turn = h("article", "turn");
+    turn.dataset.tid = item.id;
+
+    const ask = h("div", "ask");
+    const meta = h("div", "meta");
+    meta.append(h("b", null, who(item.from)), document.createTextNode(` → ${who(item.to)} · ${item.mode || "-"}`));
+    meta.append(h("span", "meta-id mono", item.id));
+    const reqText = item.request_body || "(無內容)";
+    const long = reqText.length > 140 || reqText.split("\n").length > 3;
+    ask.append(meta, h("div", "ask-body" + (long && !openAsk.has(item.id) ? " clamp" : ""), reqText));
+    if (long) {
+      const more = h("button", "link-btn", openAsk.has(item.id) ? "收合" : "展開全文");
+      more.type = "button";
+      more.onclick = () => { toggleSet(openAsk, item.id); rerender(item.id); };
+      ask.append(more);
+    }
+    turn.append(ask);
+
+    if (item.to === "gemini") {
+      turn.append(h("div", "status-line", item.response_body ? "Gemini 已回覆" : "已交接給 Gemini，等待回覆…"));
+      if (item.response_body) turn.append(answer(item));
+      return turn;
+    }
+    if (item.state === "pending") {
+      const paused = stateData && stateData.paused;
+      turn.append(liveRow(item, item.error ? `無法解析：${item.error}` : paused ? "已暫停，排隊中" : "等待 daemon 接單…", false));
+      return turn;
+    }
+    if (item.state === "deferred") {
+      turn.append(liveRow(item, item.summary || "已達每小時上限，暫緩排隊稍後自動重試…", false));
+      return turn;
+    }
+    if (item.state === "rejected") {
+      turn.append(h("div", "status-line warn", `已拒絕：${item.error || item.summary || "未知原因"}`));
+      return turn;
+    }
+
+    const steps = item.steps || [];
+    if (steps.length || item.state !== "running") turn.append(workBlock(item, steps));
+    if (item.state === "running") {
+      const last = steps[steps.length - 1];
+      const cur = thinking.has(item.id)
+        ? "思考 / 撰寫回覆中"
+        : last
+          ? `${verbOf(last)} ${relPath(last.target) || last.tool_name || ""}`
+          : "啟動 agy…";
+      turn.append(liveRow(item, cur, true));
+      return turn;
+    }
+    if (item.state === "failed") turn.append(h("div", "status-line err", `失敗：${item.summary || "未知原因"}`));
+    if (item.response_body) turn.append(answer(item));
+    footer(item, turn);
+    return turn;
+  }
+
+  function nearBottom(box) {
+    return box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  }
+
+  function renderThread() {
+    const box = $("thread");
+    const stick = forceBottom || nearBottom(box);
+    const prevTop = box.scrollTop;
+    forceBottom = false;
+    box.textContent = "";
+    const items = (thread && thread.items) || [];
+    if (!project) {
+      box.append(h("div", "empty", "~/Gemini_Workspace 下還沒有專案。\n先執行 gbx collab init <project>。"));
+      return;
+    }
+    if (!items.length) {
+      box.append(h("div", "empty", "這個對話還沒有工單。\n在下方輸入任務派給 agy，\n或讓 Gemini 透過 GemBridge 寫入 .collab/requests/。"));
+      return;
+    }
+    let prev = null;
+    for (const it of items) {
+      const ms = Date.parse(it.at || "");
+      if (!Number.isNaN(ms) && (prev === null || ms - prev > 30 * 60 * 1000 || new Date(ms).toDateString() !== new Date(prev).toDateString())) {
+        box.append(h("div", "divider", dayLabel(ms)));
+      }
+      if (!Number.isNaN(ms)) prev = ms;
+      box.append(renderTurn(it));
+    }
+    box.scrollTop = stick ? box.scrollHeight : prevTop;
+    $("jumpBtn").classList.toggle("hidden", nearBottom(box));
+  }
+
+  function rerender(tid) {
+    const item = thread && thread.items.find((i) => i.id === tid);
+    const box = $("thread");
+    const node = box.querySelector(`[data-tid="${CSS.escape(tid)}"]`);
+    if (!item || !node) return;
+    const stick = nearBottom(box);
+    node.replaceWith(renderTurn(item));
+    if (stick) box.scrollTop = box.scrollHeight;
+  }
+
+  // ---------- data ----------
   async function refreshState() {
     try {
-      const res = await apiFetch("/api/state", { cache: "no-store" });
-      if (res.status === 401) {
-        el("offlineBanner").classList.add("hidden");
-        showAuthNeeded();
-        return;
-      }
-      if (!res.ok) throw new Error("bad status");
-      stateData = await res.json();
-      renderState();
+      const data = await api("/api/state");
+      if (!data || !Array.isArray(data.projects)) throw new Error("bad state payload");
+      stateData = data;
+    } catch (e) {
+      if (!e || !e.auth) setOnline(false);
+      return;
+    }
+    const names = stateData.projects.map((p) => p.name);
+    if (!names.includes(project)) {
+      project = names[0] || "";
+      follow = true;
+    }
+    const proj = getProj();
+    if (follow) {
+      const sess = (proj && proj.session && proj.session.conversation_id) || "";
+      cid = sess || (proj && proj.conversations && proj.conversations[0] && proj.conversations[0].cid) || "";
+    }
+    renderHeader();
+    await refreshThread();
+    setOnline(true);
+  }
+
+  async function refreshThread() {
+    if (!project) {
+      thread = null;
+      threadKey = "";
+      renderThread();
+      return;
+    }
+    const key = `${project}|${cid}`;
+    let data;
+    try {
+      data = await api(`/api/thread?project=${encodeURIComponent(project)}&cid=${encodeURIComponent(cid)}`);
+      if (!data || !Array.isArray(data.items)) return;
     } catch {
-      el("connDot").className = "dot dot-off";
-      el("offlineBanner").classList.remove("hidden");
+      return;
+    }
+    if (`${project}|${cid}` !== key) return;
+    const sig = (stateData && stateData.paused ? "P" : "") + JSON.stringify(data.items.map((i) => [
+      i.id, i.state, i.finished_at, (i.steps || []).length, (i.response_body || "").length,
+      (i.steps || []).map((s) => s.state).join(","),
+    ]));
+    if (key !== threadKey) forceBottom = true;
+    else if (sig === threadSig) return;
+    thread = data;
+    threadKey = key;
+    threadSig = sig;
+    for (const it of data.items) if (it.state !== "running") thinking.delete(it.id);
+    renderThread();
+  }
+
+  function scheduleState() {
+    clearTimeout(stateTimer);
+    stateTimer = setTimeout(refreshState, 200);
+  }
+
+  function upsertStep(ev) {
+    const item = thread && thread.items.find((i) => i.id === ev.id);
+    if (!item) { scheduleState(); return; }
+    const step = {
+      step_index: ev.step_index, state: ev.state, step_type: ev.step_type, tool_name: ev.tool_name,
+      target: ev.target, duration_seconds: ev.duration_seconds, denied: !!ev.denied || ev.event === "agy_denied",
+      error: ev.error,
+    };
+    const steps = item.steps || (item.steps = []);
+    const idx = step.step_index != null ? steps.findIndex((s) => s.step_index === step.step_index) : -1;
+    if (idx >= 0) steps[idx] = { ...steps[idx], ...step, denied: steps[idx].denied || step.denied };
+    else steps.push(step);
+    if (item.state === "pending" || item.state === "deferred") item.state = "running";
+    thinking.delete(item.id);
+    rerender(item.id);
+  }
+
+  function onEvent(ev) {
+    if (ev.replay) return;
+    if (["approval_needed", "approval_resolved", "daemon_state"].includes(ev.event)) {
+      scheduleState();
+      if (ev.event === "approval_resolved" && $("dirPickerBox").open) loadBrowseDirs();
+      return;
+    }
+    if (ev.project && ev.project !== project) {
+      if (["ticket_claimed", "ticket_done", "ticket_rejected", "ticket_deferred"].includes(ev.event)) scheduleState();
+      return;
+    }
+    switch (ev.event) {
+      case "agy_step":
+      case "agy_denied":
+        upsertStep(ev);
+        break;
+      case "agy_thinking":
+        thinking.add(ev.id);
+        rerender(ev.id);
+        break;
+      case "agy_init":
+        if (follow && ev.conversation_id) cid = ev.conversation_id;
+        scheduleState();
+        break;
+      case "ticket_done":
+      case "ticket_rejected":
+      case "ticket_deferred":
+        thinking.delete(ev.id);
+        scheduleState();
+        break;
+      case "ticket_claimed":
+      case "resume_fallback":
+        scheduleState();
+        break;
+      case "config_updated":
+        scheduleState();
+        if ($("dirPickerBox").open) loadBrowseDirs();
+        break;
+      default:
+        break;
     }
   }
 
@@ -464,163 +727,179 @@
     }
     if (!uiToken) return;
     es = new EventSource(`${API}/api/stream?token=${encodeURIComponent(uiToken)}`);
-    es.onopen = () => {
-      el("connDot").className = "dot dot-on";
-      el("offlineBanner").classList.add("hidden");
-      el("authBanner").classList.add("hidden");
-    };
+    es.onopen = () => setOnline(true);
+    es.onerror = () => setOnline(false);
     es.onmessage = (msg) => {
-      try {
-        const ev = JSON.parse(msg.data);
-        if (ev.replay) return;
-        if (ev.project && ev.project === currentProject && (ev.event === "agy_step" || ev.event === "agy_denied")) {
-          liveSteps.push(ev);
-          if (liveSteps.length > 40) liveSteps = liveSteps.slice(-40);
-          renderSteps(liveSteps);
-        }
-        if (ev.event === "ticket_claimed") {
-          liveSteps = [];
-          selectedTicketId = ev.id || "";
-        }
-        if (["ticket_claimed", "agy_init", "ticket_done", "ticket_rejected", "ticket_deferred", "daemon_state", "approval_needed", "approval_resolved", "config_updated"].includes(ev.event)) {
-          scheduleRefresh();
-          if (ev.event === "config_updated" && el("dirPickerBox").open) loadBrowseDirs();
-          if (ev.event === "ticket_done" && ev.project === currentProject && ev.id) {
-            selectTicket(ev.project, ev.id);
-          }
-        }
-      } catch {
-        // ignore malformed line
-      }
-    };
-    es.onerror = () => {
-      el("connDot").className = "dot dot-off";
+      let ev;
+      try { ev = JSON.parse(msg.data); } catch { return; }
+      if (ev && typeof ev === "object") onEvent(ev);
     };
   }
 
-  el("projectSelect").addEventListener("change", (e) => {
-    currentProject = e.target.value;
-    selectedTicketId = "";
-    detailData = null;
-    liveSteps = [];
-    renderState();
-    renderDetail();
-    if (el("dirPickerBox").open) loadBrowseDirs();
+  // ---------- composer ----------
+  const CHIPS = {
+    to: [["agy", "agy"], ["gemini", "交接 Gemini"]],
+    mode: [["work", "work"], ["review", "review"], ["ask", "ask"]],
+    session: [["continue", "沿用對話"], ["new", "新對話"]],
+  };
+  const comp = { to: store.get("to", "agy"), mode: store.get("mode", "work"), session: "continue" };
+  function renderChips() {
+    for (const k of Object.keys(CHIPS)) {
+      const opt = CHIPS[k].find((o) => o[0] === comp[k]) || CHIPS[k][0];
+      comp[k] = opt[0];
+      $("chip-" + k).textContent = opt[1];
+    }
+    $("chip-mode").classList.toggle("chip-warn", comp.to === "agy" && comp.mode === "work");
+    $("chip-session").classList.toggle("hidden", comp.to !== "agy");
+  }
+  for (const k of Object.keys(CHIPS)) {
+    $("chip-" + k).addEventListener("click", () => {
+      const opts = CHIPS[k];
+      const i = opts.findIndex((o) => o[0] === comp[k]);
+      comp[k] = opts[(i + 1) % opts.length][0];
+      if (k !== "session") store.set(k, comp[k]);
+      renderChips();
+    });
+  }
+
+  const ta = $("compBody");
+  function autosize() {
+    ta.style.height = "auto";
+    ta.style.height = Math.min(160, ta.scrollHeight) + "px";
+  }
+  ta.addEventListener("input", autosize);
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {
+      e.preventDefault();
+      submit();
+    }
   });
 
-  el("dirPickerBox").addEventListener("toggle", () => {
-    if (el("dirPickerBox").open) loadBrowseDirs();
+  async function submit() {
+    const body = ta.value.trim();
+    if (!project) { toast("請先建立或選擇專案"); return; }
+    if (!body) { ta.focus(); return; }
+    const btn = $("sendBtn");
+    btn.disabled = true;
+    try {
+      const data = await api("/api/submit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project, to: comp.to, mode: comp.mode, body,
+          session: comp.to === "agy" ? comp.session : "",
+        }),
+      });
+      ta.value = "";
+      autosize();
+      comp.session = "continue";
+      renderChips();
+      follow = true;
+      forceBottom = true;
+      if (data.gemini_prompt) await copy(data.gemini_prompt, `已建單 ${data.id}，Gemini 提示詞已複製`);
+      else toast(`已派單給 agy：${data.id}`);
+      await refreshState();
+    } catch (e) {
+      if (!e.auth) toast(e.message || "送單失敗");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $("sendBtn").addEventListener("click", submit);
+
+  // ---------- header & auth controls ----------
+  $("projectSelect").addEventListener("change", (e) => {
+    project = e.target.value;
+    store.set("project", project);
+    follow = true;
+    thread = null;
+    threadKey = "";
+    refreshState();
+    if ($("dirPickerBox").open) loadBrowseDirs();
   });
+  $("convBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    buildConvMenu();
+    toggleMenu("convMenu");
+  });
+  $("moreBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMenu("moreMenu");
+    if (!$("moreMenu").classList.contains("hidden") && $("dirPickerBox").open) loadBrowseDirs();
+  });
+  for (const id of ["convMenu", "moreMenu"]) $(id).addEventListener("click", (e) => e.stopPropagation());
+  document.addEventListener("click", closeMenus);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });
 
-  el("dirFilterInput").addEventListener("input", renderDirPicker);
+  $("dirPickerBox").addEventListener("toggle", () => {
+    if ($("dirPickerBox").open) loadBrowseDirs();
+  });
+  $("dirFilterInput").addEventListener("input", renderDirPicker);
 
-  el("pauseBtn").addEventListener("click", async () => {
+  $("pauseBtn").addEventListener("click", async () => {
     if (!stateData) return;
-    const ep = stateData.paused ? "/api/resume" : "/api/pause";
-    const res = await apiFetch(ep, { method: "POST" });
-    if (res.status === 401) { showAuthNeeded(); return; }
-    await refreshState();
+    try {
+      await api(stateData.paused ? "/api/resume" : "/api/pause", { method: "POST" });
+    } catch (e) {
+      if (!e.auth) toast(e.message);
+    }
+    refreshState();
   });
-
-  el("copyRestartBtn").addEventListener("click", () => {
-    copyText("systemctl --user restart gbx-collab.service", "已複製重啟指令");
+  $("resetSessionBtn").addEventListener("click", async () => {
+    closeMenus();
+    if (!project) return;
+    if (!confirm("清除續聊後，下一張 agy 工單會開新的對話。確定嗎？")) return;
+    try {
+      await api("/api/reset-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project }),
+      });
+      toast("已清除續聊，下一張工單會開新對話");
+    } catch (e) {
+      if (!e.auth) toast(e.message);
+    }
+    follow = true;
+    refreshState();
   });
-
-  el("copyTokenCmdBtn").addEventListener("click", () => {
-    copyText("gbx collab ui-token", "已複製取得權杖指令");
+  $("copyAllowReadBtn").addEventListener("click", () => {
+    closeMenus();
+    copy("gbx collab allow-read ~/path/to/legacy-repo ~/path/to/notes", "已複製 allow-read 範例");
   });
+  $("copyRestartBtn").addEventListener("click", () => copy("systemctl --user restart gbx-collab.service", "已複製重啟指令"));
+  $("copyTokenCmdBtn").addEventListener("click", () => copy("gbx collab ui-token", "已複製取得權杖指令"));
 
-  el("authSaveBtn").addEventListener("click", async () => {
-    const val = (el("authTokenInput").value || "").trim();
-    if (!val) { showToast("請貼上權杖"); return; }
+  async function saveAuthToken() {
+    const val = ($("authTokenInput").value || "").trim();
+    if (!val) { toast("請貼上權杖"); return; }
     uiToken = val;
-    try { localStorage.setItem("gbx_ui_token", uiToken); } catch {}
+    try { localStorage.setItem("gbx_ui_token", uiToken); } catch { /* ignore */ }
     if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
       chrome.storage.local.set({ gbx_ui_token: uiToken }).catch(() => {});
     }
-    el("authTokenInput").value = "";
+    $("authTokenInput").value = "";
     await refreshState();
     connectSSE();
-  });
-
-  el("copyAllowReadBtn").addEventListener("click", () => {
-    copyText("gbx collab allow-read ~/path/to/legacy-repo ~/path/to/notes", "已複製 allow-read 範例");
-  });
-
-  el("copyAttachBtn").addEventListener("click", () => {
-    const proj = getProject();
-    if (!proj) return;
-    const cid = el("sessionCid").textContent;
-    if (!cid || cid === "尚未建立") return;
-    copyText(`cd ${shQuote(stateData.root + "/" + proj.name)} && agy -r ${shQuote(cid)}`, "已複製接手指令");
-  });
-
-  el("resetSessionBtn").addEventListener("click", async () => {
-    const proj = getProject();
-    if (!proj) return;
-    const res = await apiFetch("/api/reset-session", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project: proj.name }),
-    });
-    if (res.status === 401) { showAuthNeeded(); return; }
-    showToast("已清除此專案續聊對話");
-    await refreshState();
-  });
-
-  el("compSubmitBtn").addEventListener("click", async () => {
-    const proj = getProject();
-    const body = el("compBody").value.trim();
-    if (!proj || !body) {
-      showToast("請選擇專案並輸入內容");
-      return;
-    }
-    const res = await apiFetch("/api/submit", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        project: proj.name,
-        to: el("compTo").value,
-        mode: el("compMode").value,
-        session: el("compSession").value,
-        body,
-      }),
-    });
-    if (res.status === 401) { showAuthNeeded(); return; }
-    const data = await res.json();
-    if (!res.ok) {
-      showToast(data.error || "送單失敗");
-      return;
-    }
-    el("compBody").value = "";
-    if (data.gemini_prompt) {
-      await copyText(data.gemini_prompt, `已建單 ${data.id} 並複製 Gemini 提示詞`);
-    } else {
-      showToast(`已派單給 agy: ${data.id}`);
-    }
-    await refreshState();
-  });
-
-  el("copyRespBtn").addEventListener("click", () => {
-    if (detailData && detailData.response) copyText(detailData.response, "已複製回覆內容");
-  });
-
-  for (const tabBtn of document.querySelectorAll(".tab")) {
-    tabBtn.addEventListener("click", () => {
-      for (const b of document.querySelectorAll(".tab")) b.classList.remove("active");
-      tabBtn.classList.add("active");
-      activeTab = tabBtn.dataset.tab;
-      renderDetail();
-    });
   }
+  $("authSaveBtn").addEventListener("click", saveAuthToken);
+  $("authTokenInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") saveAuthToken();
+  });
+
+  const box = $("thread");
+  box.addEventListener("scroll", () => $("jumpBtn").classList.toggle("hidden", nearBottom(box)));
+  $("jumpBtn").addEventListener("click", () => { box.scrollTop = box.scrollHeight; });
 
   setInterval(() => {
-    const proj = getProject();
-    if (!proj) return;
-    const active = proj.tickets.find((t) => t.state === "running");
-    if (active) el("activeTimer").textContent = formatElapsed(active.started_at, null);
+    for (const el of document.querySelectorAll(".clock[data-start]")) {
+      const s = Date.parse(el.dataset.start);
+      if (!Number.isNaN(s)) el.textContent = fmtClock(Math.max(0, (Date.now() - s) / 1000));
+    }
   }, 1000);
 
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshState(); });
+
+  renderChips();
   if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
     chrome.storage.local.get(["gbx_ui_token"]).then((res) => {
       if (res && res.gbx_ui_token && !uiToken) uiToken = res.gbx_ui_token;

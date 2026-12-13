@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GBX Collab — AGY 雙欄監控",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "在 Gemini 網頁版旁即時監看本機 Antigravity (agy) 協作工單、工具步驟與接手控制。",
   "permissions": ["sidePanel", "storage", "notifications"],
   "host_permissions": ["http://127.0.0.1:18789/*"],

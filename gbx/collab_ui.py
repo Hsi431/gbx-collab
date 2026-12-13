@@ -2,6 +2,7 @@
 """Loopback-only HTTP + SSE monitor server for gbx collab Chrome Side Panel."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -25,6 +26,9 @@ def _load_collab():
 collab = _load_collab()
 EXT_DIR = Path(__file__).resolve().parent / "chrome-ext"
 MAX_BODY_BYTES = 65536
+MAX_THREAD_ITEMS = 60
+UNBOUND = "__unbound__"
+_RESP_MARKER = "\n## 回覆內容\n"
 
 
 class CollabHTTPServer(ThreadingHTTPServer):
@@ -52,8 +56,8 @@ def _read_steps(collab_dir: Path, ticket_id: str) -> list[dict]:
     log_path = collab_dir / "logs" / f"{ticket_id}.jsonl"
     if not log_path.is_file() or log_path.is_symlink():
         return []
-    steps: list[dict] = []
-    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]:
+    raw: list[dict] = []
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-600:]:
         line = line.strip()
         if not line:
             continue
@@ -62,8 +66,138 @@ def _read_steps(collab_dir: Path, ticket_id: str) -> list[dict]:
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):
-            steps.append(obj)
-    return steps
+            raw.append(obj)
+    return collab.dedupe_steps(raw)[-200:]
+
+
+def _safe_read(path: Path, limit: int = 262144) -> str:
+    if not path.is_file() or path.is_symlink():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:limit]
+    except OSError:
+        return ""
+
+
+def _mtime_iso(path: Path) -> str:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OSError:
+        return ""
+
+
+def _row_time(cdir: Path, row: dict) -> str:
+    return str(row.get("started_at") or row.get("finished_at") or _mtime_iso(cdir / "requests" / f"{row['id']}.md"))
+
+
+def _row_cid(row: dict) -> str:
+    cid = row.get("conversation_id")
+    return cid if isinstance(cid, str) and collab.VALID_CID.fullmatch(cid) else ""
+
+
+def _request_body(cdir: Path, tid: str) -> str:
+    req_f = cdir / "requests" / f"{tid}.md"
+    try:
+        return collab.parse_ticket(req_f)["body"]
+    except (OSError, ValueError):
+        return _safe_read(req_f, 8192)
+
+
+def _response_body(cdir: Path, row: dict) -> str:
+    txt = row.get("response_text")
+    if isinstance(txt, str) and txt:
+        return txt
+    raw = _safe_read(cdir / "responses" / f"{row['id']}.md")
+    idx = raw.find(_RESP_MARKER)
+    if idx >= 0:
+        return raw[idx + len(_RESP_MARKER):].strip()
+    return raw.strip()
+
+
+def _title(text: str) -> str:
+    for line in (text or "").splitlines():
+        t = line.strip().lstrip("#>*- ").strip()
+        if t:
+            return t[:60]
+    return ""
+
+
+def summarize_conversations(proj: Path, rows: list[dict]) -> tuple[list[dict], int]:
+    cdir = proj / ".collab"
+    convs: dict[str, dict] = {}
+    unbound = 0
+    for row in rows:
+        cid = _row_cid(row)
+        if not cid:
+            unbound += 1
+            continue
+        at = _row_time(cdir, row)
+        c = convs.get(cid)
+        if c is None:
+            c = convs[cid] = {"cid": cid, "count": 0, "first_at": at, "last_at": at, "_first_id": row["id"]}
+        c["count"] += 1
+        if at and (not c["first_at"] or at < c["first_at"]):
+            c["first_at"] = at
+            c["_first_id"] = row["id"]
+        if at > c["last_at"]:
+            c["last_at"] = at
+    out = sorted(convs.values(), key=lambda c: c["last_at"], reverse=True)[:20]
+    for c in out:
+        c["title"] = _title(_request_body(cdir, c.pop("_first_id")))
+    return out, unbound
+
+
+def _thread_item(cdir: Path, row: dict) -> dict:
+    tid = str(row["id"])
+    state = str(row.get("state") or "pending")
+    to = str(row.get("to") or "-")
+    denied = row.get("denied_actions") if isinstance(row.get("denied_actions"), list) else []
+    changed = row.get("changed_files") if isinstance(row.get("changed_files"), list) else []
+    has_answer = state not in ("pending", "running", "deferred") or to == "gemini"
+    return {
+        "id": tid,
+        "from": str(row.get("from") or "-"),
+        "to": to,
+        "mode": str(row.get("mode") or "-"),
+        "state": state,
+        "at": _row_time(cdir, row),
+        "started_at": row.get("started_at"),
+        "finished_at": row.get("finished_at"),
+        "request_body": _request_body(cdir, tid)[:32768],
+        "response_body": _response_body(cdir, row) if has_answer else "",
+        "steps": _read_steps(cdir, tid),
+        "usage": row.get("usage") if isinstance(row.get("usage"), dict) else None,
+        "changed_files": [str(x) for x in changed][:200],
+        "denied_count": len(denied),
+        "summary": str(row.get("summary") or ""),
+        "error": str(row.get("error") or row.get("parse_error") or ""),
+        "conversation_id": _row_cid(row) or None,
+    }
+
+
+def build_thread_payload(proj: Path, cid: str) -> dict:
+    """依 conversation_id 串出一條對話。"""
+    cdir = proj / ".collab"
+    rows = collab.project_status(proj)
+    sess = collab.read_project_session(proj)
+    current = sess.get("conversation_id") if sess else None
+    want_unbound = cid == UNBOUND
+    bound = [r for r in rows if cid and not want_unbound and _row_cid(r) == cid]
+    thread_start = min((_row_time(cdir, r) for r in bound), default="")
+    picked: list[dict] = []
+    for row in rows:
+        rcid = _row_cid(row)
+        if want_unbound:
+            keep = not rcid
+        elif rcid:
+            keep = rcid == cid
+        else:
+            keep = (not cid or cid == current) and _row_time(cdir, row) >= thread_start
+        if keep:
+            picked.append(row)
+    items = [_thread_item(cdir, r) for r in picked]
+    items.sort(key=lambda x: (x["at"], x["id"]))
+    return {"project": proj.name, "cid": cid, "current_cid": current, "items": items[-MAX_THREAD_ITEMS:]}
 
 
 def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
@@ -77,6 +211,9 @@ def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
             if not collab.VALID_PROJECT.fullmatch(entry.name):
                 continue
             tickets = collab.project_status(entry)
+            conversations, unbound = summarize_conversations(entry, tickets)
+            for t in tickets:
+                t.pop("response_text", None)
             def _ticket_sort_key(r: dict):
                 st = str(r.get("state") or "")
                 prio = 2 if st == "running" else (1 if st in ("pending", "deferred") else 0)
@@ -91,6 +228,8 @@ def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
                 "session": collab.read_project_session(entry),
                 "read_dirs": [str(p) for p in collab.effective_read_dirs(entry.name, cfg)],
                 "tickets": tickets,
+                "conversations": conversations,
+                "unbound_count": unbound,
             })
     return {
         "paused": paused,
@@ -219,8 +358,8 @@ class CollabUIHandler(BaseHTTPRequestHandler):
         if path == "/panel.css":
             self._send_static("panel.css", "text/css; charset=utf-8", origin=origin)
             return
-        if path == "/panel.js":
-            self._send_static("panel.js", "application/javascript; charset=utf-8", origin=origin)
+        if path in ("/panel.js", "/md.js"):
+            self._send_static(path[1:], "application/javascript; charset=utf-8", origin=origin)
             return
         if path == "/api/state":
             if not self._check_auth(origin):
@@ -262,6 +401,22 @@ class CollabUIHandler(BaseHTTPRequestHandler):
                 "response": resp_text,
                 "steps": _read_steps(cdir, tid),
             }, origin=origin or None)
+            return
+        if path == "/api/thread":
+            if not self._check_auth(origin):
+                return
+            qs = parse_qs(parsed.query)
+            proj_name = (qs.get("project") or [""])[0]
+            cid = (qs.get("cid") or [""])[0]
+            try:
+                proj = collab.safe_project_dir(proj_name, root=self.server.root)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)}, origin=origin or None)
+                return
+            if cid and cid != UNBOUND and not collab.VALID_CID.fullmatch(cid):
+                self._send_json(400, {"error": "無效的對話 id"}, origin=origin or None)
+                return
+            self._send_json(200, build_thread_payload(proj, cid), origin=origin or None)
             return
         if path == "/api/browse":
             if not self._check_auth(origin):

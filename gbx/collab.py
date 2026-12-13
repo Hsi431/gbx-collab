@@ -542,6 +542,43 @@ def summarize_step_update(su: dict) -> dict | None:
     }
 
 
+_NON_TOOL_STEPS = frozenset({
+    "agent_response", "planner_response", "model_response", "assistant_response",
+    "thinking", "reasoning", "user_input", "user_message", "notify_user",
+})
+
+
+def is_non_tool_step(step: dict) -> bool:
+    if step.get("denied"):
+        return False
+    names = {str(step.get("tool_name") or "").lower(), str(step.get("step_type") or "").lower()}
+    return bool(names & _NON_TOOL_STEPS)
+
+
+def step_key(step: dict, fallback: int) -> str:
+    idx = step.get("step_index")
+    return f"i{idx}" if isinstance(idx, int) and not isinstance(idx, bool) else f"n{fallback}"
+
+
+def dedupe_steps(steps: list) -> list[dict]:
+    """把同一 step_index 的多筆紀錄合併成一筆（後寫覆蓋、保留首次出現順序），並排除非工具步驟。"""
+    order: list[str] = []
+    latest: dict[str, dict] = {}
+    for n, s in enumerate(steps):
+        if not isinstance(s, dict) or is_non_tool_step(s):
+            continue
+        k = step_key(s, n)
+        if k not in latest:
+            order.append(k)
+            latest[k] = dict(s)
+            continue
+        prev = latest[k]
+        merged = {**prev, **{kk: v for kk, v in s.items() if v not in (None, "")}}
+        merged["denied"] = bool(prev.get("denied") or s.get("denied"))
+        latest[k] = merged
+    return [latest[k] for k in order]
+
+
 def load_approvals(state_dir: Path | None = None) -> list[dict]:
     sdir = STATE if state_dir is None else state_dir
     path = sdir / "pending-approvals.json"
@@ -939,7 +976,7 @@ def _finish_ticket(
     usage: dict | None = None, conversation_id: str | None = None,
     steps_count: int = 0, last_step: dict | None = None,
     completed: bool | None = None, next_action: str = "",
-    state_dir: Path | None = None,
+    state_dir: Path | None = None, extra: dict | None = None,
 ) -> None:
     changed = changed or []
     denied = denied or []
@@ -969,6 +1006,9 @@ def _finish_ticket(
         "usage": usage,
         "summary": summary,
     }
+    if extra:
+        for k, v in extra.items():
+            status_data.setdefault(k, v)
     _write_status(collab_dir / "status" / f"{ticket_id}.json", status_data)
     lines = [
         f"# 工單回覆: {ticket_id}",
@@ -1098,8 +1138,12 @@ def _exec_agy_stream(
     last_result: dict | None = None
     step_denied: list[dict] = []
     seen_denied: set[tuple] = set()
-    steps_count = int(running_state.get("steps_count") or 0)
+    base_steps = int(running_state.get("steps_count") or 0)
+    steps_count = base_steps
     last_step: dict | None = running_state.get("last_step")
+    step_sigs: dict[str, tuple] = {}
+    tool_keys: set[str] = set()
+    n_updates = 0
 
     try:
         assert proc.stdout is not None
@@ -1126,21 +1170,46 @@ def _exec_agy_stream(
             elif ev == "step_update" and isinstance(obj.get("step_update"), dict):
                 su = obj["step_update"]
                 step = summarize_step_update(su)
-                if step:
-                    append_step_log(collab_dir, tid, step)
-                    steps_count += 1
-                    last_step = step
-                    running_state["conversation_id"] = cid
-                    running_state["steps_count"] = steps_count
-                    running_state["last_step"] = step
-                    _write_status(status_path, running_state)
-                    stream_ev = "agy_denied" if step["denied"] else "agy_step"
-                    append_stream(state_dir, {"event": stream_ev, "project": proj_dir.name, "id": tid, **step})
-                    if step["denied"]:
-                        key = (step.get("step_index"), step["tool_name"], step["target"], step["error"])
-                        if key not in seen_denied:
-                            seen_denied.add(key)
-                            step_denied.append({"action": step["tool_name"], "target": step["target"], "message": step["error"]})
+                if not step:
+                    raw_st = str(su.get("step_type") or "").lower()
+                    if raw_st in _NON_TOOL_STEPS and raw_st not in ("user_input", "user_message"):
+                        n_updates += 1
+                        skey = step_key(su, n_updates)
+                        sig = (su.get("state"), raw_st, "", False, "")
+                        if step_sigs.get(skey) != sig:
+                            step_sigs[skey] = sig
+                            append_stream(state_dir, {
+                                "event": "agy_thinking", "project": proj_dir.name, "id": tid,
+                                "step_index": su.get("step_index"), "state": su.get("state"),
+                            })
+                    continue
+                n_updates += 1
+                skey = step_key(step, n_updates)
+                sig = (step.get("state"), step["tool_name"], step["target"], step["denied"], step["error"])
+                if step_sigs.get(skey) == sig:
+                    continue
+                step_sigs[skey] = sig
+                if is_non_tool_step(step):
+                    append_stream(state_dir, {
+                        "event": "agy_thinking", "project": proj_dir.name, "id": tid,
+                        "step_index": step.get("step_index"), "state": step.get("state"),
+                    })
+                    continue
+                append_step_log(collab_dir, tid, step)
+                tool_keys.add(skey)
+                steps_count = base_steps + len(tool_keys)
+                last_step = step
+                running_state["conversation_id"] = cid
+                running_state["steps_count"] = steps_count
+                running_state["last_step"] = step
+                _write_status(status_path, running_state)
+                stream_ev = "agy_denied" if step["denied"] else "agy_step"
+                append_stream(state_dir, {"event": stream_ev, "project": proj_dir.name, "id": tid, **step})
+                if step["denied"]:
+                    key = (step.get("step_index"), step["tool_name"], step["target"], step["error"])
+                    if key not in seen_denied:
+                        seen_denied.add(key)
+                        step_denied.append({"action": step["tool_name"], "target": step["target"], "message": step["error"]})
             elif ev == "result" and isinstance(obj.get("result"), dict):
                 last_result = obj["result"]
     finally:
@@ -1215,11 +1284,15 @@ def process_ticket(
 
     if MODE_RANK[mode] > MODE_RANK[max_mode]:
         if not claim_ticket(status_path, {
-            "id": tid, "state": "running", "mode": mode, "from": ticket["from"], "started_at": started_at,
+            "id": tid, "state": "running", "mode": mode, "from": ticket["from"], "to": ticket["to"], "started_at": started_at,
         }):
             return None
         reason = f"工單模式 {mode} 超過允許上限 {max_mode}。"
-        _finish_ticket(proj_dir, collab_dir, tid, mode, "rejected", started_at=started_at, summary=reason, body=reason, completed=False, next_action="none", state_dir=state_dir)
+        _finish_ticket(
+            proj_dir, collab_dir, tid, mode, "rejected",
+            started_at=started_at, summary=reason, body=reason, completed=False, next_action="none",
+            state_dir=state_dir, extra={"from": ticket["from"], "to": ticket["to"], "response_text": ""},
+        )
         return "rejected"
 
     if not peek_rate_limit(max_per_hour, state_dir=state_dir):
@@ -1227,7 +1300,7 @@ def process_ticket(
             return None
         reason = f"已達每小時執行上限 ({max_per_hour}/h)，暫緩排隊稍後自動重試。"
         if claim_ticket(status_path, {
-            "id": tid, "state": "deferred", "mode": mode, "from": ticket["from"],
+            "id": tid, "state": "deferred", "mode": mode, "from": ticket["from"], "to": ticket["to"],
             "started_at": started_at, "summary": reason, "next_action": "wait_rate_limit",
         }):
             append_stream(state_dir, {"event": "ticket_deferred", "project": proj_dir.name, "id": tid, "mode": mode, "reason": reason})
@@ -1239,6 +1312,7 @@ def process_ticket(
         "state": "running",
         "mode": mode,
         "from": ticket["from"],
+        "to": ticket["to"],
         "started_at": started_at,
         "conversation_id": None,
         "steps_count": 0,
@@ -1287,7 +1361,11 @@ def process_ticket(
             )
     except OSError as exc:
         msg = f"無法啟動 agy: {exc}"
-        _finish_ticket(proj_dir, collab_dir, tid, mode, "failed", started_at=started_at, summary=msg, body=msg, completed=False, next_action="retry", state_dir=state_dir)
+        _finish_ticket(
+            proj_dir, collab_dir, tid, mode, "failed",
+            started_at=started_at, summary=msg, body=msg, completed=False, next_action="retry",
+            state_dir=state_dir, extra={"from": ticket["from"], "to": ticket["to"], "response_text": ""},
+        )
         return "failed"
 
     cid = run_res["cid"]
@@ -1303,6 +1381,7 @@ def process_ticket(
             started_at=started_at, rc=rc, summary=msg, body=msg,
             conversation_id=cid, steps_count=steps_count, last_step=last_step,
             completed=False, next_action="retry", state_dir=state_dir,
+            extra={"from": ticket["from"], "to": ticket["to"], "response_text": ""},
         )
         return "failed"
 
@@ -1333,6 +1412,7 @@ def process_ticket(
         body=body, changed=changed, denied=denied, usage=usage,
         conversation_id=cid, steps_count=steps_count, last_step=last_step,
         completed=completed, next_action=next_action, state_dir=state_dir,
+        extra={"from": ticket["from"], "to": ticket["to"], "response_text": response[:200_000]},
     )
 
     enabled_read_set = {str(p) for p in read_dirs}
