@@ -42,11 +42,14 @@ async function pollApprovals() {
   for (const item of items) {
     if (!item.id || seenSet.has(item.id)) continue;
     if (chrome.notifications && chrome.notifications.create) {
+      const isCodex = item.kind === "codex_dispatch";
       chrome.notifications.create(`apr-${item.id}`, {
         type: "basic",
         iconUrl: chrome.runtime.getURL("icon128.png"),
-        title: `AGY 請求唯讀權限（${item.project || "-"}）`,
-        message: `${item.target || ""}\n${item.reason || "請打開側邊欄核准或拒絕"}`,
+        title: isCodex ? `請求派工給 Codex（${item.project || "-"}）` : `AGY 請求唯讀權限（${item.project || "-"}）`,
+        message: isCodex
+          ? `${item.model || "luna"} · ${item.target || ""}\n${item.reason || "請打開側邊欄核准或拒絕"}`
+          : `${item.target || ""}\n${item.reason || "請打開側邊欄核准或拒絕"}`,
       }).catch(() => {});
     }
   }

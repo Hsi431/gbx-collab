@@ -18,6 +18,24 @@
   let uiToken = "";
   try { uiToken = localStorage.getItem("gbx_ui_token") || ""; } catch { /* ignore */ }
 
+  const FS_MIN = 11, FS_MAX = 20, FS_DEFAULT = 13;
+  let fontSize = parseInt(store.get("fontSize", String(FS_DEFAULT)), 10);
+  if (!Number.isFinite(fontSize) || fontSize < FS_MIN || fontSize > FS_MAX) fontSize = FS_DEFAULT;
+  function applyFontSize(size, persist = false) {
+    fontSize = Math.min(FS_MAX, Math.max(FS_MIN, Math.round(size)));
+    document.documentElement.style.setProperty("--fs", `${fontSize}px`);
+    const val = $("fsResetBtn");
+    if (val) val.textContent = `${fontSize}px`;
+    if ($("fsDecBtn")) $("fsDecBtn").disabled = fontSize <= FS_MIN;
+    if ($("fsIncBtn")) $("fsIncBtn").disabled = fontSize >= FS_MAX;
+    if (persist) {
+      store.set("fontSize", String(fontSize));
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+        chrome.storage.local.set({ gbx_font_size: fontSize }).catch(() => {});
+      }
+    }
+  }
+
   let stateData = null;
   let project = store.get("project", "");
   let cid = "";
@@ -85,7 +103,7 @@
   const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
   const shortCid = (c) => (c ? c.slice(0, 8) : "");
   const toggleSet = (set, k) => (set.has(k) ? set.delete(k) : set.add(k));
-  const who = (a) => ({ human: "你", gemini: "Gemini", agy: "agy" }[a] || a || "-");
+  const who = (a) => ({ human: "你", gemini: "Gemini", agy: "agy", codex: "Codex" }[a] || a || "-");
   const pad = (n) => String(n).padStart(2, "0");
 
   function fmtDur(sec) {
@@ -155,11 +173,14 @@
   function notifyApproval(item) {
     if (typeof chrome === "undefined" || !chrome.notifications || !chrome.notifications.create) return;
     const iconUrl = (chrome.runtime && chrome.runtime.getURL) ? chrome.runtime.getURL("icon128.png") : "icon128.png";
+    const isCodex = item.kind === "codex_dispatch";
     chrome.notifications.create(`apr-${item.id}`, {
       type: "basic",
       iconUrl,
-      title: `AGY 請求唯讀權限（${item.project}）`,
-      message: `${item.target}\n${item.reason || "請在側邊欄核准或拒絕"}`,
+      title: isCodex ? `請求派工給 Codex（${item.project}）` : `AGY 請求唯讀權限（${item.project}）`,
+      message: isCodex
+        ? `${item.model || "luna"} · ${item.target}\n${item.reason || "請在側邊欄核准或拒絕"}`
+        : `${item.target}\n${item.reason || "請在側邊欄核准或拒絕"}`,
     }).catch(() => {});
   }
   function renderApprovals() {
@@ -189,12 +210,20 @@
     $("approvalsCount").textContent = String(items.length);
     list.textContent = "";
     for (const item of items) {
+      const isCodex = item.kind === "codex_dispatch";
       const row = h("div", "apr-item");
       const meta = h("div", "apr-meta mono");
       meta.append(h("span", null, item.project || "-"), h("span", null, item.ticket_id || "-"));
-      const target = h("div", "apr-target mono", item.target || "");
-      const reason = h("div", "apr-reason", item.reason || "請求唯讀外部目錄");
+      const targetText = isCodex
+        ? `Codex (${item.model || "luna"}${item.effort ? " · " + item.effort : ""} · ${item.ticket_type || "邏輯"}) → ${item.target || ""}`
+        : (item.target || "");
+      const target = h("div", "apr-target mono", targetText);
+      const reason = h("div", "apr-reason", item.reason || (isCodex ? "請求主機代派給 Codex" : "請求唯讀外部目錄"));
       row.append(meta, target, reason);
+      if (isCodex && item.body) {
+        const snippet = String(item.body).trim();
+        row.append(h("div", "apr-note", snippet.length > 240 ? snippet.slice(0, 240) + "…" : snippet));
+      }
       if (item.cross_project) {
         row.append(h("div", "apr-note", "跨專案唯讀（系統會自動隱藏對方的 .collab/）"));
       }
@@ -203,17 +232,26 @@
       }
       const actions = h("div", "apr-actions");
 
-      const bRetry = h("button", "btn-xs btn-amber", "開放並續做");
-      bRetry.type = "button";
-      bRetry.onclick = () => handleApproval(item.id, "approve", true);
-      const bAllow = h("button", "btn-xs btn-primary", "僅開放");
-      bAllow.type = "button";
-      bAllow.onclick = () => handleApproval(item.id, "approve", false);
-      const bDeny = h("button", "btn-xs btn-danger-ghost", "拒絕");
-      bDeny.type = "button";
-      bDeny.onclick = () => handleApproval(item.id, "deny", false);
-
-      actions.append(bRetry, bAllow, bDeny);
+      if (isCodex) {
+        const bGo = h("button", "btn-xs btn-amber", "核准並派給 Codex");
+        bGo.type = "button";
+        bGo.onclick = () => handleApproval(item.id, "approve", false);
+        const bDeny = h("button", "btn-xs btn-danger-ghost", "拒絕");
+        bDeny.type = "button";
+        bDeny.onclick = () => handleApproval(item.id, "deny", false);
+        actions.append(bGo, bDeny);
+      } else {
+        const bRetry = h("button", "btn-xs btn-amber", "開放並續做");
+        bRetry.type = "button";
+        bRetry.onclick = () => handleApproval(item.id, "approve", true);
+        const bAllow = h("button", "btn-xs btn-primary", "僅開放");
+        bAllow.type = "button";
+        bAllow.onclick = () => handleApproval(item.id, "approve", false);
+        const bDeny = h("button", "btn-xs btn-danger-ghost", "拒絕");
+        bDeny.type = "button";
+        bDeny.onclick = () => handleApproval(item.id, "deny", false);
+        actions.append(bRetry, bAllow, bDeny);
+      }
       row.append(actions);
       list.append(row);
     }
@@ -226,8 +264,13 @@
         body: JSON.stringify({ id, action, retry }),
       });
       if (action === "approve") {
-        if (res && res.continuation_id) toast(`已開放並建立續做工單：${res.continuation_id}`);
-        else toast(retry ? "已開放並排入重跑" : "已開放唯讀權限");
+        if (res && res.approval && res.approval.kind === "codex_dispatch") {
+          toast(`已核准派給 Codex：${res.continuation_id || ""}`);
+        } else if (res && res.continuation_id) {
+          toast(`已開放並建立續做工單：${res.continuation_id}`);
+        } else {
+          toast(retry ? "已開放並排入重跑" : "已開放唯讀權限");
+        }
       } else {
         toast("已拒絕請求");
       }
@@ -582,6 +625,10 @@
       turn.append(liveRow(item, item.summary || "已達每小時上限，暫緩排隊稍後自動重試…", false));
       return turn;
     }
+    if (item.state === "awaiting_approval") {
+      turn.append(liveRow(item, item.summary || "等待你在上方核准派給 Codex…", false));
+      return turn;
+    }
     if (item.state === "rejected") {
       turn.append(h("div", "status-line warn", `已拒絕：${item.error || item.summary || "未知原因"}`));
       return turn;
@@ -595,7 +642,7 @@
         ? "思考 / 撰寫回覆中"
         : last
           ? `${verbOf(last)} ${relPath(last.target) || last.tool_name || ""}`
-          : "啟動 agy…";
+          : (item.to === "codex" ? "Codex 執行中…" : "啟動 agy…");
       turn.append(liveRow(item, cur, true));
       return turn;
     }
@@ -784,7 +831,7 @@
 
   // ---------- composer ----------
   const CHIPS = {
-    to: [["agy", "agy"], ["gemini", "交接 Gemini"]],
+    to: [["agy", "agy"], ["codex", "Codex"], ["gemini", "交接 Gemini"]],
     mode: [["work", "work"], ["review", "review"], ["ask", "ask"]],
     session: [["continue", "沿用對話"], ["new", "新對話"]],
   };
@@ -795,7 +842,7 @@
       comp[k] = opt[0];
       $("chip-" + k).textContent = opt[1];
     }
-    $("chip-mode").classList.toggle("chip-warn", comp.to === "agy" && comp.mode === "work");
+    $("chip-mode").classList.toggle("chip-warn", comp.to !== "gemini" && comp.mode === "work");
     $("chip-session").classList.toggle("hidden", comp.to !== "agy");
   }
   for (const k of Object.keys(CHIPS)) {
@@ -843,6 +890,7 @@
       follow = true;
       forceBottom = true;
       if (data.gemini_prompt) await copy(data.gemini_prompt, `已建單 ${data.id}，Gemini 提示詞已複製`);
+      else if (comp.to === "codex") toast(`已送出 Codex 工單 ${data.id}，請在上方核准派工`);
       else toast(`已派單給 agy：${data.id}`);
       await refreshState();
     } catch (e) {
@@ -912,6 +960,9 @@
     closeMenus();
     copy("gbx collab allow-read ~/path/to/legacy-repo ~/path/to/notes", "已複製 allow-read 範例");
   });
+  $("fsDecBtn").addEventListener("click", () => applyFontSize(fontSize - 1, true));
+  $("fsIncBtn").addEventListener("click", () => applyFontSize(fontSize + 1, true));
+  $("fsResetBtn").addEventListener("click", () => applyFontSize(FS_DEFAULT, true));
   $("copyRestartBtn").addEventListener("click", () => copy("systemctl --user restart gbx-collab.service", "已複製重啟指令"));
   $("copyTokenCmdBtn").addEventListener("click", () => copy("gbx collab ui-token", "已複製取得權杖指令"));
 
@@ -945,10 +996,14 @@
 
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshState(); });
 
+  applyFontSize(fontSize, false);
   renderChips();
   if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-    chrome.storage.local.get(["gbx_ui_token"]).then((res) => {
+    chrome.storage.local.get(["gbx_ui_token", "gbx_font_size"]).then((res) => {
       if (res && res.gbx_ui_token && !uiToken) uiToken = res.gbx_ui_token;
+      if (res && typeof res.gbx_font_size === "number" && store.get("fontSize", "") === "") {
+        applyFontSize(res.gbx_font_size, false);
+      }
       refreshState();
       connectSSE();
     }).catch(() => {

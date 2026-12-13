@@ -68,6 +68,10 @@ elif scenario == "request_read_reply":
     req_line = os.environ.get("FAKE_REQ_READ", "")
     print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": f"請協助開放目錄\\nREQUEST_READ: {req_line}\\n謝謝", "denied_actions": []}}))
     sys.exit(0)
+elif scenario == "request_codex":
+    msg = "請轉派給 Codex\\n```dispatch-codex\\nmodel: sol62\\ntype: 邏輯\\ntarget: /etc\\nnetwork: true\\n---\\n補上 codex_out.txt\\n```"
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": msg, "denied_actions": []}}))
+    sys.exit(0)
 elif scenario == "fail_exit":
     print("boom", file=sys.stderr)
     sys.exit(2)
@@ -1051,6 +1055,102 @@ class TestCollab(unittest.TestCase):
         self.assertIn("gbx collab login", res_auth["stderr"])
         auth_req.unlink(missing_ok=True)
         st_auth.unlink(missing_ok=True)
+
+    def test_codex_dispatch_brokered_and_approval_gated(self):
+        # 1. extract_codex_dispatches enforces allowlist and drops unsafe keys
+        parsed = collab.extract_codex_dispatches(
+            "```dispatch-codex\nmodel: bad-model\neffort: invalid\ntype: 效能\ntarget: /etc\nnetwork: true\n---\n優化迴圈\n```"
+        )
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["model"], "luna")
+        self.assertEqual(parsed[0]["effort"], "")
+        self.assertEqual(parsed[0]["ticket_type"], "效能")
+        self.assertEqual(parsed[0]["body"], "優化迴圈")
+
+        # 2. Fake host codex-dispatch binary (records args & creates a file in -C)
+        fake_codex = self.base / "fake_codex_dispatch"
+        codex_rec = self.base / "codex_rec.json"
+        fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "argv = sys.argv[1:]\n"
+            "c_dir = argv[argv.index('-C') + 1]\n"
+            "t_file = argv[argv.index('-t') + 1]\n"
+            "l_file = argv[argv.index('-l') + 1]\n"
+            "Path(os.environ['FAKE_CODEX_REC']).write_text(json.dumps({\n"
+            "  'argv': argv, 'ticket': Path(t_file).read_text(encoding='utf-8'),\n"
+            "}, ensure_ascii=False), encoding='utf-8')\n"
+            "Path(c_dir, 'codex_out.txt').write_text('by codex\\n', encoding='utf-8')\n"
+            "Path(l_file).write_text('codex ok\\n', encoding='utf-8')\n"
+            "print('codex finished')\n",
+            encoding="utf-8",
+        )
+        fake_codex.chmod(0o755)
+
+        # bwrap isolation invariant: ~/.codex and ~/.npm-global must never be mounted inside agy sandbox
+        fake_home = self.base / "fake_home_codex"
+        (fake_home / ".codex").mkdir(parents=True)
+        (fake_home / ".npm-global" / "bin").mkdir(parents=True)
+        with patch.object(Path, "home", return_value=fake_home):
+            bwrap_pref = collab.build_bwrap_prefix(self.proj, self.state, mode="work")
+        self.assertNotIn(str((fake_home / ".codex").resolve()), bwrap_pref)
+        self.assertNotIn(str((fake_home / ".npm-global").resolve()), bwrap_pref)
+
+        # 3. agy response requesting dispatch-codex -> approval -> host executes fake_codex
+        self._write_ticket("agy-ask-codex.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\n請評估是否派給 codex\n")
+        with patch.object(collab, "build_bwrap_prefix", return_value=[]), patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "request_codex"}):
+            collab.run_once(self.proj.name, root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+
+        approvals = collab.load_approvals(self.state)
+        self.assertEqual(len(approvals), 1)
+        apr = approvals[0]
+        self.assertEqual(apr["kind"], "codex_dispatch")
+        self.assertEqual(apr["model"], "sol62")
+        self.assertEqual(apr["target"], str(self.proj.resolve()))
+
+        res = collab.resolve_approval(apr["id"], action="approve", root=self.root, state_dir=self.state)
+        new_tid = res["continuation_id"]
+        with patch.dict(os.environ, {"FAKE_CODEX_REC": str(codex_rec)}):
+            collab.run_once(self.proj.name, root=self.root, state_dir=self.state, codex_dispatch_bin=str(fake_codex))
+
+        rec = json.loads(codex_rec.read_text(encoding="utf-8"))
+        self.assertEqual(rec["argv"][rec["argv"].index("-C") + 1], str(self.proj.resolve()))
+        for forbidden_flag in ("-n", "--network", "-D", "-S", "--verify"):
+            self.assertNotIn(forbidden_flag, rec["argv"])
+        self.assertIn("類型: 邏輯", rec["ticket"])
+        self.assertIn("定樣: 免(", rec["ticket"])
+        st_new = json.loads((self.proj / ".collab" / "status" / f"{new_tid}.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_new["state"], "done")
+        self.assertIn("A codex_out.txt", st_new["changed_files"])
+        self.assertEqual(collab.load_codex_approvals(self.state), {})
+
+        # 4. Direct to: codex ticket requires approval; deny rejects without running codex
+        codex_rec.unlink(missing_ok=True)
+        self._write_ticket("direct-deny.md", "---\nfrom: human\nto: codex\nmode: work\n---\n直接派給 codex\n")
+        with patch.dict(os.environ, {"FAKE_CODEX_REC": str(codex_rec)}):
+            collab.run_once(self.proj.name, root=self.root, state_dir=self.state, codex_dispatch_bin=str(fake_codex))
+        self.assertFalse(codex_rec.exists())
+        st_wait = json.loads((self.proj / ".collab" / "status" / "direct-deny.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_wait["state"], "awaiting_approval")
+        apr_deny = collab.load_approvals(self.state)[0]
+        collab.resolve_approval(apr_deny["id"], action="deny", root=self.root, state_dir=self.state)
+        st_rej = json.loads((self.proj / ".collab" / "status" / "direct-deny.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_rej["state"], "rejected")
+        self.assertFalse(codex_rec.exists())
+
+        # 5. Anti-tamper: modifying ticket after approval rejects instead of executing
+        tamper_req = self._write_ticket("direct-tamper.md", "---\nfrom: human\nto: codex\nmode: work\n---\n原本任務\n")
+        collab.run_once(self.proj.name, root=self.root, state_dir=self.state, codex_dispatch_bin=str(fake_codex))
+        apr_tamper = collab.load_approvals(self.state)[0]
+        collab.resolve_approval(apr_tamper["id"], action="approve", root=self.root, state_dir=self.state)
+        tamper_req.write_text("---\nfrom: human\nto: codex\nmode: work\n---\n遭竄改任務\n", encoding="utf-8")
+        with patch.dict(os.environ, {"FAKE_CODEX_REC": str(codex_rec)}):
+            collab.run_once(self.proj.name, root=self.root, state_dir=self.state, codex_dispatch_bin=str(fake_codex))
+        self.assertFalse(codex_rec.exists())
+        st_tamper = json.loads((self.proj / ".collab" / "status" / "direct-tamper.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_tamper["state"], "rejected")
+        self.assertIn("修改", st_tamper["summary"])
 
 
 if __name__ == "__main__":

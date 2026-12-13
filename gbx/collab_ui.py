@@ -155,7 +155,7 @@ def _thread_item(cdir: Path, row: dict) -> dict:
     to = str(row.get("to") or "-")
     denied = row.get("denied_actions") if isinstance(row.get("denied_actions"), list) else []
     changed = row.get("changed_files") if isinstance(row.get("changed_files"), list) else []
-    has_answer = state not in ("pending", "running", "deferred") or to == "gemini"
+    has_answer = state not in ("pending", "running", "deferred", "awaiting_approval") or to == "gemini"
     return {
         "id": tid,
         "from": str(row.get("from") or "-"),
@@ -229,7 +229,7 @@ def build_state_payload(
                 t.pop("response_text", None)
             def _ticket_sort_key(r: dict):
                 st = str(r.get("state") or "")
-                prio = 2 if st == "running" else (1 if st in ("pending", "deferred") else 0)
+                prio = 2 if st == "running" else (1 if st in ("pending", "deferred", "awaiting_approval") else 0)
                 return (prio, str(r.get("started_at") or ""), float(r.get("mtime") or 0.0), str(r.get("id") or ""))
             tickets.sort(key=_ticket_sort_key, reverse=True)
             tickets = tickets[:30]

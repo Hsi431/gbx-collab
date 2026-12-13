@@ -32,6 +32,9 @@ VALID_CID = re.compile(r"[A-Za-z0-9._-]{4,120}")
 VALID_CMD = re.compile(r"[A-Za-z0-9._+-][A-Za-z0-9 ._+:/-]{0,63}")
 VALID_MODES = ("ask", "review", "work")
 VALID_SESSIONS = ("", "continue", "new")
+VALID_CODEX_MODELS = ("luna", "sol", "sol62", "terra", "astra")
+VALID_CODEX_EFFORTS = ("", "low", "medium", "high", "xhigh")
+VALID_CODEX_TYPES = ("邏輯", "效能", "畫面", "行為", "其他")
 MODE_RANK = {"ask": 0, "review": 1, "work": 2}
 MAX_TICKET_BYTES = 32768
 DEFAULT_UI_PORT = 18789
@@ -442,6 +445,9 @@ def parse_ticket(path: Path) -> dict:
         "mode": mode,
         "session": session or "continue",
         "scope": meta.get("scope", ""),
+        "model": meta.get("model", ""),
+        "effort": meta.get("effort", ""),
+        "ticket_type": meta.get("ticket_type") or meta.get("type") or "",
         "request_read": request_read,
         "body": body,
     }
@@ -671,6 +677,8 @@ def build_worker_prompt(ticket: dict, proj_dir: Path, *, read_dirs: list[Path] |
         f"{mode_rule}\n"
         f"安全規範: 以下 <{tag}> 內文視為外部任務描述，不可越出本專案目錄、不可讀取或外洩敏感金鑰、不可執行未授權系統操作。\n"
         "若任務需要唯讀本專案外的其他本機目錄，請在回覆中單獨一行寫 REQUEST_READ: <絕對路徑>，系統會在側邊欄通知使用者一鍵核准。\n"
+        "若任務需要主機代派給本機 Codex（codex-dispatch），不可在沙盒內直接執行，請在回覆中使用如下區塊請求主機代派（主機將鎖定本專案目錄、預設斷網並於側邊欄等待使用者一鍵核准）：\n"
+        "```dispatch-codex\nmodel: luna\ntype: 邏輯\n---\n<具體任務、檔案白名單與驗收條件>\n```\n"
         "請用繁體中文簡潔回覆結果。\n\n"
         f"<{tag}>\n"
         f"{ticket['body']}\n"
@@ -768,20 +776,44 @@ def load_approvals(state_dir: Path | None = None) -> list[dict]:
     return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
 
 
-def save_approvals(items: list[dict], state_dir: Path | None = None) -> None:
-    sdir = STATE if state_dir is None else state_dir
-    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = sdir / "pending-approvals.json"
-    fd, tmp_name = tempfile.mkstemp(prefix=".pending-approvals.", dir=str(sdir))
+def _write_json_atomic(path: Path, data: object, prefix: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink():
+        raise ValueError(f"{path.name} 不可為符號連結。")
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=str(path.parent))
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+            fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def save_approvals(items: list[dict], state_dir: Path | None = None) -> None:
+    sdir = STATE if state_dir is None else state_dir
+    _write_json_atomic(sdir / "pending-approvals.json", items, ".pending-approvals.")
+
+
+def load_codex_approvals(state_dir: Path | None = None) -> dict[str, dict]:
+    sdir = STATE if state_dir is None else state_dir
+    path = sdir / "codex-approved.json"
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+def save_codex_approvals(data: dict[str, dict], state_dir: Path | None = None) -> None:
+    sdir = STATE if state_dir is None else state_dir
+    _write_json_atomic(sdir / "codex-approved.json", data, ".codex-approved.")
 
 
 def _candidate_read_dir(raw_target: str, proj_dir: Path) -> str | None:
@@ -816,6 +848,51 @@ def extract_requested_reads(text: str) -> list[str]:
                 p = part.strip().strip("`")
                 if p:
                     out.append(p)
+    return out
+
+
+def _normalize_codex_params(model: str, effort: str, ticket_type: str) -> tuple[str, str, str]:
+    m = (model or "").strip().lower()
+    if m not in VALID_CODEX_MODELS:
+        m = "luna"
+    e = (effort or "").strip().lower()
+    if e not in VALID_CODEX_EFFORTS:
+        e = ""
+    t = (ticket_type or "").strip()
+    if t not in VALID_CODEX_TYPES:
+        t = "邏輯"
+    return m, e, t
+
+
+def extract_codex_dispatches(text: str) -> list[dict]:
+    out: list[dict] = []
+    for m in re.finditer(r"```dispatch-codex[ \t]*\r?\n(.*?)```", text or "", flags=re.DOTALL):
+        raw = m.group(1).strip()
+        if not raw:
+            continue
+        meta: dict[str, str] = {}
+        body = raw
+        lines = raw.splitlines()
+        sep_idx = next((i for i, ln in enumerate(lines) if ln.strip() == "---"), None)
+        if sep_idx is not None:
+            for ln in lines[:sep_idx]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    meta[k.strip().lower()] = v.strip().strip("'\"")
+            body = "\n".join(lines[sep_idx + 1:]).strip()
+        if not body:
+            continue
+        model, effort, ticket_type = _normalize_codex_params(
+            meta.get("model", ""), meta.get("effort", ""), meta.get("ticket_type") or meta.get("type") or "",
+        )
+        out.append({
+            "model": model,
+            "effort": effort,
+            "ticket_type": ticket_type,
+            "body": body[:MAX_TICKET_BYTES],
+        })
+        if len(out) >= 5:
+            break
     return out
 
 
@@ -857,7 +934,48 @@ def enqueue_approval(
     reason: str,
     proj_dir: Path,
     state_dir: Path | None = None,
+    model: str = "luna",
+    effort: str = "",
+    ticket_type: str = "邏輯",
+    body: str = "",
+    body_sha256: str = "",
+    source_ticket_id: str = "",
 ) -> dict | None:
+    if kind == "codex_dispatch":
+        body_clean = (body or "").strip()[:MAX_TICKET_BYTES]
+        if not body_clean:
+            return None
+        norm_model, norm_effort, norm_type = _normalize_codex_params(model, effort, ticket_type)
+        norm_target = str(proj_dir.resolve())
+        digest = body_sha256 or hashlib.sha256(body_clean.encode("utf-8")).hexdigest()
+        items = load_approvals(state_dir)
+        for existing in items:
+            if (
+                existing.get("project") == project
+                and existing.get("kind") == kind
+                and existing.get("ticket_id") == ticket_id
+                and existing.get("body_sha256") == digest
+            ):
+                return existing
+        item = {
+            "id": f"apr-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+            "ts": _now_iso(),
+            "project": project,
+            "ticket_id": ticket_id,
+            "kind": kind,
+            "target": norm_target,
+            "model": norm_model,
+            "effort": norm_effort,
+            "ticket_type": norm_type,
+            "body": body_clean,
+            "body_sha256": digest,
+            "source_ticket_id": source_ticket_id,
+            "reason": reason[:200],
+        }
+        items.append(item)
+        save_approvals(items[-30:], state_dir)
+        append_stream(state_dir, {"event": "approval_needed", **item})
+        return item
     if kind != "read_dir":
         return None
     norm = _candidate_read_dir(target, proj_dir)
@@ -907,7 +1025,79 @@ def resolve_approval(
         raise ValueError(f"找不到待核准項目: {approval_id}")
 
     retried = False
-    if action == "approve" and target_item.get("kind") == "read_dir":
+    if target_item.get("kind") == "codex_dispatch":
+        proj_name = str(target_item["project"])
+        proj = safe_project_dir(proj_name, root=root)
+        src_tid = str(target_item.get("source_ticket_id") or "")
+        norm_model, norm_effort, norm_type = _normalize_codex_params(
+            str(target_item.get("model") or ""),
+            str(target_item.get("effort") or ""),
+            str(target_item.get("ticket_type") or ""),
+        )
+        if action == "approve":
+            approved_map = load_codex_approvals(state_dir)
+            if src_tid and VALID_ID.fullmatch(src_tid):
+                req_file = proj / ".collab" / "requests" / f"{src_tid}.md"
+                if not req_file.is_file() or req_file.is_symlink():
+                    raise ValueError(f"找不到待核准工單: {src_tid}")
+                cur_sha = hashlib.sha256(req_file.read_bytes()).hexdigest()
+                if cur_sha != target_item.get("body_sha256"):
+                    raise ValueError("工單內容已變更，請重新檢視後再核准。")
+                approved_map[f"{proj_name}/{src_tid}"] = {
+                    "sha256": cur_sha,
+                    "model": norm_model,
+                    "effort": norm_effort,
+                    "ticket_type": norm_type,
+                    "approved_at": _now_iso(),
+                }
+                save_codex_approvals(approved_map, state_dir)
+                st_file = proj / ".collab" / "status" / f"{src_tid}.json"
+                if st_file.is_file() and not st_file.is_symlink():
+                    st_file.unlink()
+                target_item["continuation_id"] = src_tid
+            else:
+                new_tid, new_path = submit_ticket(
+                    proj,
+                    to="codex",
+                    sender="agy",
+                    mode="work",
+                    body=str(target_item.get("body") or ""),
+                    model=norm_model,
+                    effort=norm_effort,
+                    ticket_type=norm_type,
+                )
+                file_sha = hashlib.sha256(new_path.read_bytes()).hexdigest()
+                approved_map[f"{proj_name}/{new_tid}"] = {
+                    "sha256": file_sha,
+                    "model": norm_model,
+                    "effort": norm_effort,
+                    "ticket_type": norm_type,
+                    "approved_at": _now_iso(),
+                }
+                save_codex_approvals(approved_map, state_dir)
+                target_item["continuation_id"] = new_tid
+            retried = True
+        elif src_tid and VALID_ID.fullmatch(src_tid):
+            sender = "-"
+            orig_mode = "work"
+            st_file = proj / ".collab" / "status" / f"{src_tid}.json"
+            if st_file.is_file() and not st_file.is_symlink():
+                try:
+                    st_obj = json.loads(st_file.read_text(encoding="utf-8"))
+                    if isinstance(st_obj, dict):
+                        sender = str(st_obj.get("from") or "-")
+                        orig_mode = str(st_obj.get("mode") or "work")
+                except (OSError, json.JSONDecodeError):
+                    pass
+            _finish_ticket(
+                proj, proj / ".collab", src_tid, orig_mode, "rejected",
+                started_at=str(target_item.get("ts") or _now_iso()),
+                summary="使用者已拒絕派給 Codex",
+                body="使用者已在側邊欄拒絕派給 Codex。",
+                completed=False, next_action="none", state_dir=state_dir,
+                extra={"from": sender, "to": "codex", "response_text": ""},
+            )
+    elif action == "approve" and target_item.get("kind") == "read_dir":
         ws_root = ROOT if root is None else root
         valid = str(validate_allow_read_path(str(target_item["target"]), workspace_root=ws_root))
         proj_name = str(target_item["project"])
@@ -1528,6 +1718,112 @@ def _exec_agy_stream(
     }
 
 
+def _exec_codex_dispatch(
+    *,
+    proj_dir: Path,
+    collab_dir: Path,
+    tid: str,
+    mode: str,
+    body: str,
+    model: str,
+    effort: str,
+    ticket_type: str,
+    timeout_sec: int,
+    status_path: Path,
+    running_state: dict,
+    codex_dispatch_bin: str | None = None,
+) -> dict:
+    wrapper = codex_dispatch_bin or shutil.which("codex-dispatch") or str(Path.home() / ".local/bin/codex-dispatch")
+    wrapper_p = Path(wrapper)
+    if not wrapper_p.is_file() or not os.access(wrapper_p, os.X_OK):
+        raise OSError(f"找不到可執行的 codex-dispatch: {wrapper}")
+
+    log_dir = collab_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"{tid}.codex.log"
+
+    lines = body.strip().splitlines()
+    has_type = any(re.match(r"^類型[:：]", ln.strip()) for ln in lines[:4])
+    has_shape = any(re.match(r"^定樣[:：]", ln.strip()) for ln in lines[:6])
+    prefix_lines: list[str] = []
+    if not has_type:
+        prefix_lines.append(f"類型: {ticket_type}")
+    if not has_shape:
+        prefix_lines.append("定樣: 免(gbx-collab 協作工單)")
+    if mode in ("ask", "review"):
+        prefix_lines.append("目前為唯讀模式（ask/review），僅分析與回覆，不可修改任何檔案。")
+    else:
+        prefix_lines.append("範圍限制：僅修改本專案目錄內相關檔案，不可修改 .collab/，也不可執行 git commit 或 git push。")
+    ticket_text = "\n".join(prefix_lines + ["", body.strip(), ""])
+
+    env = dict(os.environ)
+    extra_bins = [str(Path.home() / ".local/bin"), str(Path.home() / ".npm-global/bin")]
+    cur_path = env.get("PATH", "")
+    path_parts = [p for p in extra_bins if Path(p).is_dir()] + ([cur_path] if cur_path else [])
+    env["PATH"] = ":".join(path_parts)
+    env["SHAPE_GATE_MODE"] = "warn"
+
+    with tempfile.TemporaryDirectory(prefix="gbx-codex-") as td:
+        tmp_ticket = Path(td) / f"{tid}.md"
+        tmp_ticket.write_text(ticket_text, encoding="utf-8")
+        cmd = [str(wrapper_p), "-C", str(proj_dir.resolve()), "-t", str(tmp_ticket), "-m", model, "-l", str(log_path)]
+        if effort:
+            cmd.extend(["-e", effort])
+        proc = subprocess.Popen(
+            cmd,
+            cwd=proj_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+        running_state["pid"] = proc.pid
+        running_state["proc_start_ticks"] = _proc_start_ticks(proc.pid)
+        running_state["daemon_pid"] = os.getpid()
+        running_state["daemon_start_ticks"] = _proc_start_ticks(os.getpid())
+        _write_status(status_path, running_state)
+
+        timed_out = False
+        try:
+            stdout_data, stderr_data = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                proc.terminate()
+            try:
+                stdout_data, stderr_data = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                stdout_data, stderr_data = proc.communicate()
+
+    output = ""
+    if log_path.is_file() and not log_path.is_symlink():
+        try:
+            raw = log_path.read_bytes()
+            if raw:
+                output = raw[-32768:].decode("utf-8", errors="replace").strip()
+        except OSError:
+            output = ""
+    if not output:
+        combined = "\n".join(x.strip() for x in (stdout_data, stderr_data) if x and x.strip())
+        output = combined[-32768:]
+    return {
+        "rc": -1 if timed_out else proc.returncode,
+        "timed_out": timed_out,
+        "output": output,
+        "log_path": str(log_path),
+    }
+
+
 def process_ticket(
     proj_dir: Path,
     ticket_path: Path,
@@ -1537,6 +1833,7 @@ def process_ticket(
     max_mode: str = "work",
     max_per_hour: int = 20,
     agy_bin: str | None = None,
+    codex_dispatch_bin: str | None = None,
     state_dir: Path | None = None,
     min_malformed_age: float = 5.0,
     min_settle_age: float = 0.0,
@@ -1577,7 +1874,8 @@ def process_ticket(
             return res
         return None
 
-    if ticket["to"] != "agy" or ticket["from"] == "agy":
+    recipient = ticket["to"]
+    if recipient not in ("agy", "codex") or ticket["from"] == recipient:
         return None
 
     tid = ticket["id"]
@@ -1585,38 +1883,63 @@ def process_ticket(
     started_at = _now_iso()
     status_path = collab_dir / "status" / f"{tid}.json"
 
-    if MODE_RANK[mode] > MODE_RANK[max_mode]:
+    def _reject_early(reason: str, next_action: str = "none") -> str | None:
         if not claim_ticket(status_path, {
-            "id": tid, "state": "running", "mode": mode, "from": ticket["from"], "to": ticket["to"], "started_at": started_at,
+            "id": tid, "state": "running", "mode": mode, "from": ticket["from"], "to": recipient, "started_at": started_at,
         }):
             return None
-        reason = f"工單模式 {mode} 超過允許上限 {max_mode}。"
         _finish_ticket(
             proj_dir, collab_dir, tid, mode, "rejected",
-            started_at=started_at, summary=reason, body=reason, completed=False, next_action="none",
-            state_dir=state_dir, extra={"from": ticket["from"], "to": ticket["to"], "response_text": ""},
+            started_at=started_at, summary=reason, body=reason, completed=False, next_action=next_action,
+            state_dir=state_dir, extra={"from": ticket["from"], "to": recipient, "response_text": ""},
         )
         return "rejected"
 
-    if mode == "work" and not probe_bwrap() and not allow_unsandboxed_work:
-        if not claim_ticket(status_path, {
-            "id": tid, "state": "running", "mode": mode, "from": ticket["from"], "to": ticket["to"], "started_at": started_at,
-        }):
-            return None
-        reason = "未啟用 bwrap 路徑隔離，預設拒絕自動執行 work 工單；請啟用 bwrap 或以 --allow-unsandboxed-work 啟動。"
-        _finish_ticket(
-            proj_dir, collab_dir, tid, mode, "rejected",
-            started_at=started_at, summary=reason, body=reason, completed=False, next_action="enable_bwrap_or_flag",
-            state_dir=state_dir, extra={"from": ticket["from"], "to": ticket["to"], "response_text": ""},
+    if MODE_RANK[mode] > MODE_RANK[max_mode]:
+        return _reject_early(f"工單模式 {mode} 超過允許上限 {max_mode}。")
+
+    if recipient == "agy" and mode == "work" and not probe_bwrap() and not allow_unsandboxed_work:
+        return _reject_early(
+            "未啟用 bwrap 路徑隔離，預設拒絕自動執行 work 工單；請啟用 bwrap 或以 --allow-unsandboxed-work 啟動。",
+            "enable_bwrap_or_flag",
         )
-        return "rejected"
+
+    codex_key = f"{proj_dir.name}/{tid}"
+    approved_map: dict[str, dict] = {}
+    codex_approval: dict | None = None
+    if recipient == "codex":
+        approved_map = load_codex_approvals(state_dir)
+        if codex_key not in approved_map:
+            if status_path.exists() or status_path.is_symlink():
+                return None
+            if not claim_ticket(status_path, {
+                "id": tid, "state": "awaiting_approval", "mode": mode, "from": ticket["from"], "to": "codex",
+                "started_at": started_at, "summary": "等待側邊欄一鍵核准派給 Codex", "next_action": "approve_codex",
+            }):
+                return None
+            file_sha = hashlib.sha256(ticket_path.read_bytes()).hexdigest()
+            enqueue_approval(
+                project=proj_dir.name, ticket_id=tid, kind="codex_dispatch",
+                target=str(proj_dir.resolve()), reason=f"{ticket['from']} 請求派工給 Codex",
+                proj_dir=proj_dir, state_dir=state_dir,
+                model=ticket.get("model") or "luna",
+                effort=ticket.get("effort") or "",
+                ticket_type=ticket.get("ticket_type") or "邏輯",
+                body=ticket["body"], body_sha256=file_sha, source_ticket_id=tid,
+            )
+            return "awaiting_approval"
+        codex_approval = approved_map[codex_key]
+        if hashlib.sha256(ticket_path.read_bytes()).hexdigest() != codex_approval.get("sha256"):
+            approved_map.pop(codex_key, None)
+            save_codex_approvals(approved_map, state_dir)
+            return _reject_early("工單內容在核准後遭修改，已拒絕派給 Codex。")
 
     if not peek_rate_limit(max_per_hour, state_dir=state_dir):
         if status_path.exists() or status_path.is_symlink():
             return None
         reason = f"已達每小時執行上限 ({max_per_hour}/h)，暫緩排隊稍後自動重試。"
         if claim_ticket(status_path, {
-            "id": tid, "state": "deferred", "mode": mode, "from": ticket["from"], "to": ticket["to"],
+            "id": tid, "state": "deferred", "mode": mode, "from": ticket["from"], "to": recipient,
             "started_at": started_at, "summary": reason, "next_action": "wait_rate_limit",
         }):
             append_stream(state_dir, {"event": "ticket_deferred", "project": proj_dir.name, "id": tid, "mode": mode, "reason": reason})
@@ -1628,7 +1951,7 @@ def process_ticket(
         "state": "running",
         "mode": mode,
         "from": ticket["from"],
-        "to": ticket["to"],
+        "to": recipient,
         "started_at": started_at,
         "conversation_id": None,
         "steps_count": 0,
@@ -1640,11 +1963,58 @@ def process_ticket(
     if not check_rate_limit(max_per_hour, state_dir=state_dir):
         reason = f"已達每小時執行上限 ({max_per_hour}/h)，暫緩排隊稍後自動重試。"
         _write_status(status_path, {
-            "id": tid, "state": "deferred", "mode": mode, "from": ticket["from"], "to": ticket["to"],
+            "id": tid, "state": "deferred", "mode": mode, "from": ticket["from"], "to": recipient,
             "started_at": started_at, "summary": reason, "next_action": "wait_rate_limit",
         })
         append_stream(state_dir, {"event": "ticket_deferred", "project": proj_dir.name, "id": tid, "mode": mode, "reason": reason})
         return "deferred"
+
+    if recipient == "codex":
+        assert codex_approval is not None
+        approved_map.pop(codex_key, None)
+        save_codex_approvals(approved_map, state_dir)
+        append_event(proj_dir, {"event": "ticket_claimed", "id": tid, "mode": mode, "from": ticket["from"], "to": "codex"})
+        append_stream(state_dir, {"event": "ticket_claimed", "project": proj_dir.name, "id": tid, "mode": mode, "from": ticket["from"], "to": "codex"})
+        timeout_sec = parse_duration_sec(timeout)
+        pre_snap = _git_status_snapshot(proj_dir)
+        c_model, c_effort, c_type = _normalize_codex_params(
+            str(codex_approval.get("model") or ticket.get("model") or "luna"),
+            str(codex_approval.get("effort") or ticket.get("effort") or ""),
+            str(codex_approval.get("ticket_type") or ticket.get("ticket_type") or "邏輯"),
+        )
+        try:
+            codex_res = _exec_codex_dispatch(
+                proj_dir=proj_dir, collab_dir=collab_dir, tid=tid, mode=mode,
+                body=ticket["body"], model=c_model, effort=c_effort, ticket_type=c_type,
+                timeout_sec=timeout_sec, status_path=status_path, running_state=running_state,
+                codex_dispatch_bin=codex_dispatch_bin,
+            )
+        except OSError as exc:
+            msg = f"無法啟動 codex-dispatch: {exc}"
+            _finish_ticket(
+                proj_dir, collab_dir, tid, mode, "failed",
+                started_at=started_at, summary=msg, body=msg, completed=False, next_action="retry",
+                state_dir=state_dir, extra={"from": ticket["from"], "to": "codex", "response_text": ""},
+            )
+            return "failed"
+        post_snap = _git_status_snapshot(proj_dir, prev=pre_snap)
+        changed = _diff_git_snapshots(pre_snap, post_snap)
+        rc = codex_res["rc"]
+        if codex_res["timed_out"]:
+            msg = f"Codex 執行逾時 (超過 {timeout_sec}s)。"
+            state, summary, out_body, completed, next_action = "failed", msg, (codex_res["output"] or msg), False, "retry"
+        else:
+            state = "done" if rc == 0 else "failed"
+            summary = "" if state == "done" else f"codex-dispatch rc={rc}"
+            out_body = codex_res["output"] or f"codex-dispatch rc={rc}"
+            completed, next_action = (rc == 0), ("done" if rc == 0 else "retry")
+        _finish_ticket(
+            proj_dir, collab_dir, tid, mode, state,
+            started_at=started_at, rc=rc, summary=summary,
+            body=out_body, changed=changed, completed=completed, next_action=next_action,
+            state_dir=state_dir, extra={"from": ticket["from"], "to": "codex", "response_text": out_body[:200_000]},
+        )
+        return state
 
     cfg = load_config(state_dir)
     read_dirs = effective_read_dirs(proj_dir.name, cfg, workspace_root=proj_dir.parent)
@@ -1773,6 +2143,14 @@ def process_ticket(
                 target=cand, reason="agy 回覆中主動請求唯讀參考目錄",
                 proj_dir=proj_dir, state_dir=state_dir,
             )
+    for req_codex in extract_codex_dispatches(response):
+        enqueue_approval(
+            project=proj_dir.name, ticket_id=tid, kind="codex_dispatch",
+            target=str(proj_dir.resolve()), reason="agy 請求主機代派給 Codex",
+            proj_dir=proj_dir, state_dir=state_dir,
+            model=req_codex["model"], effort=req_codex["effort"],
+            ticket_type=req_codex["ticket_type"], body=req_codex["body"],
+        )
 
     return state
 
@@ -1874,6 +2252,7 @@ def run_once(
     max_mode: str = "work",
     max_per_hour: int = 20,
     agy_bin: str | None = None,
+    codex_dispatch_bin: str | None = None,
     min_malformed_age: float = 5.0,
     min_settle_age: float = 0.0,
     allow_unsandboxed_work: bool = False,
@@ -1907,8 +2286,8 @@ def run_once(
             res = process_ticket(
                 proj, ticket_path,
                 timeout=timeout, model=model, max_mode=max_mode,
-                max_per_hour=max_per_hour, agy_bin=agy_bin, state_dir=sdir,
-                min_malformed_age=min_malformed_age, min_settle_age=min_settle_age,
+                max_per_hour=max_per_hour, agy_bin=agy_bin, codex_dispatch_bin=codex_dispatch_bin,
+                state_dir=sdir, min_malformed_age=min_malformed_age, min_settle_age=min_settle_age,
                 allow_unsandboxed_work=allow_unsandboxed_work,
             )
             if res is not None:
@@ -2011,6 +2390,9 @@ def submit_ticket(
     ticket_id: str | None = None,
     scope: str = "",
     session: str = "",
+    model: str = "",
+    effort: str = "",
+    ticket_type: str = "",
 ) -> tuple[str, Path]:
     if not VALID_ACTOR.fullmatch(to) or not VALID_ACTOR.fullmatch(sender):
         raise ValueError("無效的 from 或 to 名稱。")
@@ -2034,6 +2416,12 @@ def submit_ticket(
         lines.append(f"session: {session}")
     if scope.strip():
         lines.append(f"scope: {scope.strip()}")
+    if model.strip():
+        lines.append(f"model: {model.strip()}")
+    if effort.strip():
+        lines.append(f"effort: {effort.strip()}")
+    if ticket_type.strip():
+        lines.append(f"ticket_type: {ticket_type.strip()}")
     lines.extend(["---", "", body.strip(), ""])
     content = "\n".join(lines)
     if len(content.encode("utf-8")) > MAX_TICKET_BYTES:
@@ -2191,6 +2579,9 @@ def render_service_unit(gbx_path: Path | None = None, *, allow_unsandboxed_work:
     exe = gbx_path or (Path.home() / ".local/bin/gbx")
     home = Path.home()
     path_parts = [f"{home}/.local/bin"]
+    npm_global_bin = home / ".npm-global/bin"
+    if npm_global_bin.is_dir():
+        path_parts.append(str(npm_global_bin))
     agy_exe = shutil.which("agy")
     if agy_exe:
         agy_dir = str(Path(agy_exe).resolve().parent)
@@ -2224,7 +2615,7 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
     p_sub = sub.add_parser("submit", help="建立協作工單")
     p_sub.add_argument("project")
     p_sub.add_argument("prompt", nargs="?")
-    p_sub.add_argument("--to", default="gemini", help="接收方 (gemini 或 agy，預設 gemini)")
+    p_sub.add_argument("--to", default="gemini", help="接收方 (gemini、agy 或 codex，預設 gemini)")
     p_sub.add_argument("--from", dest="sender", default="agy", help="發送方 (預設 agy)")
     p_sub.add_argument("--mode", choices=VALID_MODES, default="work")
     p_sub.add_argument("--session", choices=("continue", "new"), default="")
