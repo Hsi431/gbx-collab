@@ -29,9 +29,11 @@ VALID_PROJECT = re.compile(r"[\w][\w. -]{0,79}")
 VALID_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 VALID_ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 VALID_CID = re.compile(r"[A-Za-z0-9._-]{4,120}")
+VALID_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}")
 VALID_CMD = re.compile(r"[A-Za-z0-9._+-][A-Za-z0-9 ._+:/-]{0,63}")
 VALID_MODES = ("ask", "review", "work")
 VALID_SESSIONS = ("", "continue", "new")
+VALID_AGY_EFFORTS = ("", "none", "low", "medium", "high", "xhigh", "max")
 VALID_CODEX_MODELS = ("luna", "sol", "sol62", "terra", "astra")
 VALID_CODEX_EFFORTS = ("", "low", "medium", "high", "xhigh")
 VALID_CODEX_TYPES = ("邏輯", "效能", "畫面", "行為", "其他")
@@ -355,13 +357,90 @@ def read_project_session(proj_dir: Path) -> dict | None:
     return None
 
 
-def write_project_session(proj_dir: Path, cid: str, ticket_id: str) -> None:
+def write_project_session(proj_dir: Path, cid: str, ticket_id: str, *, model: str = "") -> None:
     if not VALID_CID.fullmatch(cid):
         return
     sess = proj_dir / ".collab" / "session.json"
     _ensure_no_symlink(sess)
-    data = {"conversation_id": cid, "last_ticket_id": ticket_id, "updated_at": _now_iso()}
+    prev_model = ""
+    if not model and sess.is_file():
+        prev = read_project_session(proj_dir)
+        if prev and prev.get("conversation_id") == cid:
+            prev_model = str(prev.get("model") or "")
+    use_model = model or prev_model
+    data: dict[str, str] = {"conversation_id": cid, "last_ticket_id": ticket_id, "updated_at": _now_iso()}
+    if use_model:
+        data["model"] = use_model
     write_group_file(sess, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def parse_agy_models(text: str) -> tuple[list[str], str]:
+    models: list[str] = []
+    seen: set[str] = set()
+    default_model = ""
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or re.match(r"^(?:[IWEF]\d{4}\s|ERROR:|Usage|Available|Flags:)", s):
+            continue
+        m = re.search(r"\b((?:gemini|claude|gpt|o[1-9])[A-Za-z0-9._-]*)\b", s, flags=re.IGNORECASE)
+        if not m:
+            continue
+        mid = m.group(1)
+        if mid not in seen:
+            seen.add(mid)
+            models.append(mid)
+        if not default_model and (s.startswith("*") or re.search(r"(?:\(default\)|\bdefault\b)", s, flags=re.IGNORECASE)):
+            default_model = mid
+    return models, default_model
+
+
+def discover_agy_models(*, agy_bin: str | None = None, timeout_sec: float = 8.0) -> dict:
+    exe = agy_bin or "agy"
+    bwrap_active = probe_bwrap()
+    env = _build_agy_env(bwrap_active=bwrap_active)
+    try:
+        with tempfile.TemporaryDirectory(prefix="gbx-models-") as td:
+            tmp_proj = Path(td)
+            cmd = (build_bwrap_prefix(tmp_proj, mode="ask", agy_bin=agy_bin) if bwrap_active else []) + [exe, "models"]
+            res = subprocess.run(cmd, cwd=tmp_proj, env=env, capture_output=True, text=True, timeout=timeout_sec, check=False)
+        models, default_model = parse_agy_models((res.stdout or "") + "\n" + (res.stderr or ""))
+        return {"models": models, "default_model": default_model}
+    except (OSError, subprocess.SubprocessError):
+        return {"models": [], "default_model": ""}
+
+
+def write_project_runtime(
+    proj_dir: Path,
+    *,
+    agy_models: list[str] | None = None,
+    default_model: str = "",
+    last_model: str = "",
+) -> None:
+    rt_path = proj_dir / ".collab" / "runtime.json"
+    if rt_path.is_symlink():
+        return
+    prev: dict = {}
+    if rt_path.is_file():
+        try:
+            loaded = json.loads(rt_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev = loaded
+        except (OSError, json.JSONDecodeError):
+            prev = {}
+    prev_models = [str(x) for x in prev.get("agy_models", []) if isinstance(x, str)]
+    merged_models: list[str] = []
+    for item in [*(agy_models if agy_models is not None else prev_models), last_model]:
+        if item and item not in merged_models:
+            merged_models.append(item)
+    data = {
+        "updated_at": _now_iso(),
+        "default_model": default_model or str(prev.get("default_model") or ""),
+        "last_model": last_model or str(prev.get("last_model") or ""),
+        "agy_models": merged_models,
+        "codex_models": list(VALID_CODEX_MODELS),
+        "usage_hint": "在 .collab/requests/<id>.md 的 frontmatter 加入 model: <模型名稱> 即可指定 agy 或 codex 模型；留空則使用預設模型。",
+    }
+    write_group_file(rt_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
 def clear_project_session(proj_dir: Path) -> None:
@@ -433,6 +512,9 @@ def parse_ticket(path: Path) -> dict:
 
     req_read_raw = meta.get("request_read", "")
     request_read = [x.strip() for x in req_read_raw.split(",") if x.strip()] if req_read_raw else []
+    model_val = meta.get("model", "")
+    if model_val and not VALID_MODEL.fullmatch(model_val):
+        raise ValueError(f"無效的 model 名稱: {model_val!r}")
 
     body = "\n".join(lines[end_idx + 1:]).strip()
     if not body:
@@ -445,7 +527,7 @@ def parse_ticket(path: Path) -> dict:
         "mode": mode,
         "session": session or "continue",
         "scope": meta.get("scope", ""),
-        "model": meta.get("model", ""),
+        "model": model_val,
         "effort": meta.get("effort", ""),
         "ticket_type": meta.get("ticket_type") or meta.get("type") or "",
         "request_read": request_read,
@@ -1470,8 +1552,10 @@ def _finish_ticket(
         "",
         f"- 狀態: {state} (completed={str(completed).lower()}, next_action={next_action})",
         f"- 模式: {mode}",
-        f"- 結束碼: {rc if rc is not None else 'N/A'}",
     ]
+    if status_data.get("model"):
+        lines.append(f"- 模型: {status_data['model']}")
+    lines.append(f"- 結束碼: {rc if rc is not None else 'N/A'}")
     if conversation_id:
         lines.append(f"- 對話 ID: {conversation_id}")
         lines.append(f"- 接手指令: `cd {shlex.quote(str(proj_dir))} && agy -r {shlex.quote(conversation_id)}`")
@@ -1510,6 +1594,7 @@ def _exec_agy_stream(
     timeout_sec: int,
     resume_cid: str | None,
     model: str | None,
+    effort: str | None = None,
     agy_bin: str | None,
     status_path: Path,
     running_state: dict,
@@ -1532,6 +1617,8 @@ def _exec_agy_stream(
         cmd.extend(["--resume", resume_cid])
     if model:
         cmd.extend(["--model", model])
+    if effort and effort in VALID_AGY_EFFORTS:
+        cmd.extend(["--effort", effort])
     bwrap_active = probe_bwrap() if use_bwrap is None else use_bwrap
     if bwrap_active:
         cmd = build_bwrap_prefix(
@@ -1601,6 +1688,7 @@ def _exec_agy_stream(
     timer.start()
 
     cid: str | None = resume_cid
+    actual_model: str = model or ""
     last_result: dict | None = None
     step_denied: list[dict] = []
     seen_denied: set[tuple] = set()
@@ -1625,14 +1713,23 @@ def _exec_agy_stream(
                 continue
             ev = obj.get("event")
             if ev == "init":
+                init_obj = obj.get("init") if isinstance(obj.get("init"), dict) else {}
+                raw_model = init_obj.get("model") or obj.get("model")
+                if isinstance(raw_model, str) and raw_model.strip():
+                    actual_model = raw_model.strip()
                 raw_cid = obj.get("conversation_id")
                 if isinstance(raw_cid, str) and VALID_CID.fullmatch(raw_cid):
                     cid = raw_cid
-                    write_project_session(proj_dir, cid, tid)
+                    write_project_session(proj_dir, cid, tid, model=actual_model)
                 running_state["conversation_id"] = cid
+                if actual_model:
+                    running_state["model"] = actual_model
                 running_state["pid"] = proc.pid
                 _write_status(status_path, running_state)
-                append_stream(state_dir, {"event": "agy_init", "project": proj_dir.name, "id": tid, "conversation_id": cid})
+                append_stream(state_dir, {
+                    "event": "agy_init", "project": proj_dir.name, "id": tid,
+                    "conversation_id": cid, "model": actual_model,
+                })
             elif ev == "step_update" and isinstance(obj.get("step_update"), dict):
                 su = obj["step_update"]
                 step = summarize_step_update(su)
@@ -1710,6 +1807,7 @@ def _exec_agy_stream(
         "rc": rc,
         "timed_out": timed_out,
         "cid": cid,
+        "model": actual_model,
         "last_result": last_result,
         "step_denied": step_denied,
         "steps_count": steps_count,
@@ -1982,6 +2080,8 @@ def process_ticket(
             str(codex_approval.get("effort") or ticket.get("effort") or ""),
             str(codex_approval.get("ticket_type") or ticket.get("ticket_type") or "邏輯"),
         )
+        codex_label = f"codex/{c_model}"
+        running_state["model"] = codex_label
         try:
             codex_res = _exec_codex_dispatch(
                 proj_dir=proj_dir, collab_dir=collab_dir, tid=tid, mode=mode,
@@ -1994,7 +2094,7 @@ def process_ticket(
             _finish_ticket(
                 proj_dir, collab_dir, tid, mode, "failed",
                 started_at=started_at, summary=msg, body=msg, completed=False, next_action="retry",
-                state_dir=state_dir, extra={"from": ticket["from"], "to": "codex", "response_text": ""},
+                state_dir=state_dir, extra={"from": ticket["from"], "to": "codex", "model": codex_label, "response_text": ""},
             )
             return "failed"
         post_snap = _git_status_snapshot(proj_dir, prev=pre_snap)
@@ -2012,21 +2112,27 @@ def process_ticket(
             proj_dir, collab_dir, tid, mode, state,
             started_at=started_at, rc=rc, summary=summary,
             body=out_body, changed=changed, completed=completed, next_action=next_action,
-            state_dir=state_dir, extra={"from": ticket["from"], "to": "codex", "response_text": out_body[:200_000]},
+            state_dir=state_dir, extra={"from": ticket["from"], "to": "codex", "model": codex_label, "response_text": out_body[:200_000]},
         )
         return state
 
     cfg = load_config(state_dir)
     read_dirs = effective_read_dirs(proj_dir.name, cfg, workspace_root=proj_dir.parent)
     extra_cmds = cfg.get("extra_cmds", [])
+    eff_model = ticket.get("model") or model or None
+    raw_effort = str(ticket.get("effort") or "").strip().lower()
+    eff_effort = raw_effort if raw_effort in VALID_AGY_EFFORTS else ""
+    if eff_model:
+        running_state["model"] = eff_model
+        running_state["requested_model"] = eff_model
     resume_cid = None
     if ticket.get("session", "continue") != "new":
         sess = read_project_session(proj_dir)
         if sess:
             resume_cid = sess.get("conversation_id")
 
-    append_event(proj_dir, {"event": "ticket_claimed", "id": tid, "mode": mode, "from": ticket["from"], "resume": resume_cid})
-    append_stream(state_dir, {"event": "ticket_claimed", "project": proj_dir.name, "id": tid, "mode": mode, "from": ticket["from"], "resume": resume_cid})
+    append_event(proj_dir, {"event": "ticket_claimed", "id": tid, "mode": mode, "from": ticket["from"], "resume": resume_cid, "model": eff_model or ""})
+    append_stream(state_dir, {"event": "ticket_claimed", "project": proj_dir.name, "id": tid, "mode": mode, "from": ticket["from"], "resume": resume_cid, "model": eff_model or ""})
 
     timeout_sec = parse_duration_sec(timeout)
     prompt = build_worker_prompt(ticket, proj_dir, read_dirs=read_dirs)
@@ -2036,9 +2142,9 @@ def process_ticket(
         run_res = _exec_agy_stream(
             proj_dir=proj_dir, collab_dir=collab_dir, tid=tid, mode=mode,
             prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
-            timeout_sec=timeout_sec, resume_cid=resume_cid, model=model,
-            agy_bin=agy_bin, status_path=status_path, running_state=running_state,
-            state_dir=state_dir,
+            timeout_sec=timeout_sec, resume_cid=resume_cid, model=eff_model,
+            effort=eff_effort or None, agy_bin=agy_bin, status_path=status_path,
+            running_state=running_state, state_dir=state_dir,
         )
         if resume_cid and not run_res["timed_out"] and run_res["rc"] != 0 and run_res["last_result"] is None:
             mid_snap = _git_status_snapshot(proj_dir, prev=pre_snap)
@@ -2053,24 +2159,27 @@ def process_ticket(
                 run_res = _exec_agy_stream(
                     proj_dir=proj_dir, collab_dir=collab_dir, tid=tid, mode=mode,
                     prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
-                    timeout_sec=timeout_sec, resume_cid=None, model=model,
-                    agy_bin=agy_bin, status_path=status_path, running_state=running_state,
-                    state_dir=state_dir,
+                    timeout_sec=timeout_sec, resume_cid=None, model=eff_model,
+                    effort=eff_effort or None, agy_bin=agy_bin, status_path=status_path,
+                    running_state=running_state, state_dir=state_dir,
                 )
     except OSError as exc:
         msg = f"無法啟動 agy: {exc}"
         _finish_ticket(
             proj_dir, collab_dir, tid, mode, "failed",
             started_at=started_at, summary=msg, body=msg, completed=False, next_action="retry",
-            state_dir=state_dir, extra={"from": ticket["from"], "to": ticket["to"], "response_text": ""},
+            state_dir=state_dir, extra={"from": ticket["from"], "to": ticket["to"], "model": eff_model or "", "response_text": ""},
         )
         return "failed"
 
     cid = run_res["cid"]
+    used_model = run_res.get("model") or eff_model or ""
     rc = run_res["rc"]
     steps_count = run_res["steps_count"]
     last_step = run_res["last_step"]
     last_result = run_res["last_result"]
+    if used_model:
+        write_project_runtime(proj_dir, last_model=used_model, default_model=(model or ""))
 
     if run_res["timed_out"]:
         msg = f"執行逾時 (超過 {timeout_sec}s)。"
@@ -2079,7 +2188,7 @@ def process_ticket(
             started_at=started_at, rc=rc, summary=msg, body=msg,
             conversation_id=cid, steps_count=steps_count, last_step=last_step,
             completed=False, next_action="retry", state_dir=state_dir,
-            extra={"from": ticket["from"], "to": ticket["to"], "response_text": ""},
+            extra={"from": ticket["from"], "to": ticket["to"], "model": used_model, "requested_model": eff_model or "", "response_text": ""},
         )
         return "failed"
 
@@ -2110,7 +2219,7 @@ def process_ticket(
         body=body, changed=changed, denied=denied, usage=usage,
         conversation_id=cid, steps_count=steps_count, last_step=last_step,
         completed=completed, next_action=next_action, state_dir=state_dir,
-        extra={"from": ticket["from"], "to": ticket["to"], "response_text": response[:200_000]},
+        extra={"from": ticket["from"], "to": ticket["to"], "model": used_model, "requested_model": eff_model or "", "response_text": response[:200_000]},
     )
 
     enabled_read_set = {str(p) for p in read_dirs}
@@ -2356,6 +2465,28 @@ def daemon(
     recovered = recover_orphaned_tickets(root=base, state_dir=sdir)
     if recovered:
         print(f"已復原 {recovered} 張中斷工單。", flush=True)
+
+    def _refresh_runtime_models() -> None:
+        disc = discover_agy_models(agy_bin=agy_bin)
+        if httpd is not None:
+            httpd.discovered_models = disc
+        targets = [safe_project_dir(project_name, root=base)] if project_name else []
+        if not project_name and base.is_dir() and not base.is_symlink():
+            targets = [
+                p for p in sorted(base.iterdir())
+                if not p.name.startswith((".", "-")) and not p.is_symlink() and p.is_dir()
+                and VALID_PROJECT.fullmatch(p.name) and (p / ".collab").is_dir()
+            ]
+        for proj in targets:
+            try:
+                write_project_runtime(
+                    proj, agy_models=disc.get("models") or [],
+                    default_model=model or str(disc.get("default_model") or ""),
+                )
+            except (OSError, ValueError):
+                pass
+
+    threading.Thread(target=_refresh_runtime_models, daemon=True).start()
     try:
         while not stop:
             try:
@@ -2402,6 +2533,8 @@ def submit_ticket(
         raise ValueError("session 必須是 continue 或 new。")
     if not body.strip():
         raise ValueError("工單內容不可為空。")
+    if model.strip() and not VALID_MODEL.fullmatch(model.strip()):
+        raise ValueError(f"無效的 model 名稱: {model!r}")
     if ticket_id is None:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         slug = re.sub(r"[^A-Za-z0-9]+", "-", body.strip().splitlines()[0]).strip("-").lower()[:24] or "task"
@@ -2621,6 +2754,7 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
     p_sub.add_argument("--session", choices=("continue", "new"), default="")
     p_sub.add_argument("--id", dest="ticket_id")
     p_sub.add_argument("--scope", default="")
+    p_sub.add_argument("--model", default="")
     p_sub.add_argument("--copy", action="store_true", help="複製貼給 Gemini 的提示詞到剪貼簿")
 
     p_st = sub.add_parser("status", help="查看專案工單狀態")
@@ -2697,6 +2831,7 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
         tid, tpath = submit_ticket(
             proj, to=args.to, sender=args.sender, mode=args.mode,
             body=body, ticket_id=args.ticket_id, scope=args.scope, session=args.session,
+            model=args.model,
         )
         print(f"已建立工單 {tid}: {tpath}")
         if args.to == "gemini":

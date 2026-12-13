@@ -50,6 +50,7 @@ class CollabHTTPServer(ThreadingHTTPServer):
         self.state_dir = state_dir
         self.browse_base = browse_base
         self.allow_unsandboxed_work = allow_unsandboxed_work
+        self.discovered_models: dict = {"models": [], "default_model": ""}
         self.ui_token = ui_token if ui_token is not None else collab.ensure_ui_token(state_dir)
         super().__init__(server_address, handler_cls)
 
@@ -173,6 +174,8 @@ def _thread_item(cdir: Path, row: dict) -> dict:
         "denied_count": len(denied),
         "summary": str(row.get("summary") or ""),
         "error": str(row.get("error") or row.get("parse_error") or ""),
+        "model": str(row.get("model") or ""),
+        "requested_model": str(row.get("requested_model") or ""),
         "conversation_id": _row_cid(row) or None,
     }
 
@@ -208,6 +211,7 @@ def build_state_payload(
     port: int,
     *,
     allow_unsandboxed_work: bool = False,
+    discovered_models: dict | None = None,
 ) -> dict:
     paused = (state_dir / "collab.paused").exists()
     cfg = collab.load_config(state_dir)
@@ -217,6 +221,12 @@ def build_state_payload(
         )
     ]
     projects: list[dict] = []
+    agy_models: list[str] = []
+    seen_models: set[str] = set()
+    for m in (discovered_models or {}).get("models") or []:
+        if isinstance(m, str) and m and m not in seen_models:
+            seen_models.add(m)
+            agy_models.append(m)
     if root.is_dir() and not root.is_symlink():
         for entry in sorted(root.iterdir()):
             if entry.name.startswith((".", "-")) or entry.is_symlink() or not entry.is_dir():
@@ -225,8 +235,16 @@ def build_state_payload(
                 continue
             tickets = collab.project_status(entry)
             conversations, unbound = summarize_conversations(entry, tickets)
+            sess = collab.read_project_session(entry)
+            if sess and isinstance(sess.get("model"), str) and sess["model"] and sess["model"] not in seen_models:
+                seen_models.add(sess["model"])
+                agy_models.append(sess["model"])
             for t in tickets:
                 t.pop("response_text", None)
+                tm = str(t.get("model") or "")
+                if tm and not tm.startswith("codex/") and tm not in seen_models:
+                    seen_models.add(tm)
+                    agy_models.append(tm)
             def _ticket_sort_key(r: dict):
                 st = str(r.get("state") or "")
                 prio = 2 if st == "running" else (1 if st in ("pending", "deferred", "awaiting_approval") else 0)
@@ -238,7 +256,7 @@ def build_state_payload(
                     t["recent_steps"] = _read_steps(entry / ".collab", str(t["id"]))[-12:]
             projects.append({
                 "name": entry.name,
-                "session": collab.read_project_session(entry),
+                "session": sess,
                 "read_dirs": [str(p) for p in collab.effective_read_dirs(entry.name, cfg, workspace_root=root)],
                 "global_read_dirs": global_dirs,
                 "tickets": tickets,
@@ -252,6 +270,11 @@ def build_state_payload(
         "isolation": collab.isolation_status(allow_unsandboxed_work=allow_unsandboxed_work),
         "config": cfg,
         "approvals": collab.load_approvals(state_dir),
+        "models": {
+            "agy": agy_models,
+            "agy_default": str((discovered_models or {}).get("default_model") or ""),
+            "codex": list(collab.VALID_CODEX_MODELS),
+        },
         "projects": projects,
     }
 
@@ -384,6 +407,7 @@ class CollabUIHandler(BaseHTTPRequestHandler):
                 self.server.state_dir,
                 self._port(),
                 allow_unsandboxed_work=self.server.allow_unsandboxed_work,
+                discovered_models=getattr(self.server, "discovered_models", None),
             )
             self._send_json(200, payload, origin=origin or None)
             return
@@ -580,10 +604,11 @@ class CollabUIHandler(BaseHTTPRequestHandler):
             text = str(body.get("body") or "")
             scope = str(body.get("scope") or "")
             session = str(body.get("session") or "")
+            model_name = str(body.get("model") or "")
             try:
                 proj = collab.safe_project_dir(proj_name, root=self.server.root)
                 tid, _ = collab.submit_ticket(
-                    proj, to=to, sender="human", mode=mode, body=text, scope=scope, session=session,
+                    proj, to=to, sender="human", mode=mode, body=text, scope=scope, session=session, model=model_name,
                 )
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)}, origin=origin or None)

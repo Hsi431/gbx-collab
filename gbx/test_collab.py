@@ -36,7 +36,10 @@ if scenario == "success":
     sys.exit(0)
 elif scenario == "streaming":
     cid = os.environ.get("FAKE_CID", "conv-1234-abcd")
-    print(json.dumps({"event": "init", "conversation_id": cid}), flush=True)
+    init_ev = {"event": "init", "conversation_id": cid}
+    if os.environ.get("FAKE_INIT_MODEL"):
+        init_ev["init"] = {"model": os.environ["FAKE_INIT_MODEL"]}
+    print(json.dumps(init_ev), flush=True)
     print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "done", "step_type": "tool", "tool_name": "read_file", "duration_seconds": 0.4, "tool_info": {"name": "read_file", "parameters": {"Path": "src/main.ts"}}}}), flush=True)
     print(json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "done", "step_type": "tool", "tool_name": "run_command", "duration_seconds": 1.1, "tool_info": {"name": "run_command", "parameters": {"CommandLine": "npm test"}}}}), flush=True)
     print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "串流完成", "denied_actions": [], "usage": {"total_tokens": 99}}}), flush=True)
@@ -1151,6 +1154,82 @@ class TestCollab(unittest.TestCase):
         st_tamper = json.loads((self.proj / ".collab" / "status" / "direct-tamper.json").read_text(encoding="utf-8"))
         self.assertEqual(st_tamper["state"], "rejected")
         self.assertIn("修改", st_tamper["summary"])
+
+    def test_agy_model_selection_discovery_and_reporting(self):
+        # 1. parse_agy_models extracts model IDs and default marker, ignoring log/header noise
+        models, default_m = collab.parse_agy_models(
+            "I1214 02:00:00 server.go:1] Starting\n"
+            "Available models:\n"
+            "  gemini-pro-orchestrator-neon (default)\n"
+            "  gemini-4-neon-high\n"
+            "  claude-4-sonnet\n"
+        )
+        self.assertEqual(models, ["gemini-pro-orchestrator-neon", "gemini-4-neon-high", "claude-4-sonnet"])
+        self.assertEqual(default_m, "gemini-pro-orchestrator-neon")
+
+        # 2. Invalid model rejected by parse_ticket / submit_ticket
+        bad_req = self._write_ticket("bad-model.md", "---\nfrom: gemini\nto: agy\nmode: ask\nmodel: --bad flag\n---\nhi\n")
+        with self.assertRaises(ValueError):
+            collab.parse_ticket(bad_req)
+        bad_req.unlink(missing_ok=True)
+
+        # 3. Ticket model frontmatter passes --model to agy, and init.model updates status/response/session/runtime/UI
+        self._write_ticket("m-1.md", "---\nfrom: gemini\nto: agy\nmode: ask\nmodel: gemini-pro-orchestrator-neon\n---\ncheck model\n")
+        with (
+            patch.object(collab, "build_bwrap_prefix", return_value=[]),
+            patch.dict(os.environ, {
+                "FAKE_AGY_SCENARIO": "streaming",
+                "FAKE_AGY_RECORD": str(self.record_file),
+                "FAKE_CID": "cid-model-01",
+                "FAKE_INIT_MODEL": "gemini-4-neon-high",
+            }),
+        ):
+            res = collab.run_once(self.proj.name, root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+        self.assertEqual(res, 1)
+        rec = json.loads(self.record_file.read_text(encoding="utf-8"))
+        self.assertIn("--model", rec["argv"])
+        self.assertEqual(rec["argv"][rec["argv"].index("--model") + 1], "gemini-pro-orchestrator-neon")
+
+        st = json.loads((self.proj / ".collab" / "status" / "m-1.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["model"], "gemini-4-neon-high")
+        self.assertEqual(st["requested_model"], "gemini-pro-orchestrator-neon")
+        resp_md = (self.proj / ".collab" / "responses" / "m-1.md").read_text(encoding="utf-8")
+        self.assertIn("- 模型: gemini-4-neon-high", resp_md)
+        sess = collab.read_project_session(self.proj)
+        self.assertEqual(sess["model"], "gemini-4-neon-high")
+        rt = json.loads((self.proj / ".collab" / "runtime.json").read_text(encoding="utf-8"))
+        self.assertEqual(rt["last_model"], "gemini-4-neon-high")
+        self.assertIn("gemini-4-neon-high", rt["agy_models"])
+
+        thread_payload = collab_ui.build_thread_payload(self.proj, "cid-model-01")
+        self.assertEqual(thread_payload["items"][0]["model"], "gemini-4-neon-high")
+
+        # 4. /api/submit forwards model and /api/state exposes discovered + observed models
+        httpd, _ = collab_ui.start_server(root=self.root, state_dir=self.state, port=0, ui_token="tok-model")
+        port = httpd.server_address[1]
+        httpd.discovered_models = {"models": ["gemini-pro-orchestrator-neon"], "default_model": "gemini-pro-orchestrator-neon"}
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/submit",
+                data=json.dumps({"project": self.proj.name, "to": "agy", "mode": "ask", "body": "via api", "model": "gemini-4-neon-high"}).encode("utf-8"),
+                headers={"Authorization": "Bearer tok-model", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                sub_res = json.loads(resp.read().decode("utf-8"))
+            parsed_sub = collab.parse_ticket(self.proj / ".collab" / "requests" / f"{sub_res['id']}.md")
+            self.assertEqual(parsed_sub["model"], "gemini-4-neon-high")
+
+            st_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/state", headers={"Authorization": "Bearer tok-model"})
+            with urllib.request.urlopen(st_req) as resp:
+                st_payload = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(st_payload["models"]["agy_default"], "gemini-pro-orchestrator-neon")
+            self.assertIn("gemini-pro-orchestrator-neon", st_payload["models"]["agy"])
+            self.assertIn("gemini-4-neon-high", st_payload["models"]["agy"])
+            self.assertIn("luna", st_payload["models"]["codex"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

@@ -344,6 +344,7 @@
   function renderHeader() {
     if (!stateData) return;
     renderApprovals();
+    renderModelSelect();
     const names = stateData.projects.map((p) => p.name);
     const sel = $("projectSelect");
     if (names.join("\n") !== lastProjNames) {
@@ -599,6 +600,7 @@
     const ask = h("div", "ask");
     const meta = h("div", "meta");
     meta.append(h("b", null, who(item.from)), document.createTextNode(` → ${who(item.to)} · ${item.mode || "-"}`));
+    if (item.model) meta.append(document.createTextNode(" · "), h("span", "meta-model mono", item.model));
     meta.append(h("span", "meta-id mono", item.id));
     const reqText = item.request_body || "(無內容)";
     const long = reqText.length > 140 || reqText.split("\n").length > 3;
@@ -736,7 +738,7 @@
     }
     if (`${project}|${cid}` !== key) return;
     const sig = (stateData && stateData.paused ? "P" : "") + JSON.stringify(data.items.map((i) => [
-      i.id, i.state, i.finished_at, (i.steps || []).length, (i.response_body || "").length,
+      i.id, i.state, i.model || "", i.finished_at, (i.steps || []).length, (i.response_body || "").length,
       (i.steps || []).map((s) => s.state).join(","),
     ]));
     if (key !== threadKey) forceBottom = true;
@@ -836,6 +838,34 @@
     session: [["continue", "沿用對話"], ["new", "新對話"]],
   };
   const comp = { to: store.get("to", "agy"), mode: store.get("mode", "work"), session: "continue" };
+  let agyModel = store.get("agyModel", "");
+  let codexModel = store.get("codexModel", "luna");
+  function renderModelSelect() {
+    const sel = $("modelSelect");
+    if (!sel) return;
+    if (comp.to === "gemini") {
+      sel.classList.add("hidden");
+      return;
+    }
+    sel.classList.remove("hidden");
+    sel.textContent = "";
+    const modelsInfo = (stateData && stateData.models) || {};
+    if (comp.to === "codex") {
+      const list = Array.isArray(modelsInfo.codex) && modelsInfo.codex.length ? modelsInfo.codex : ["luna", "sol62", "sol", "terra", "astra"];
+      for (const m of list) sel.append(new Option(m, m));
+      if (!list.includes(codexModel)) codexModel = list[0];
+      sel.value = codexModel;
+      return;
+    }
+    const agyDef = modelsInfo.agy_default || "";
+    const defLabel = agyDef ? `預設 (${agyDef})` : "預設模型";
+    sel.append(new Option(defLabel, ""));
+    const rawList = Array.isArray(modelsInfo.agy) ? modelsInfo.agy.slice() : [];
+    if (!rawList.length) rawList.push("gemini-pro-orchestrator-neon");
+    if (agyModel && !rawList.includes(agyModel)) rawList.push(agyModel);
+    for (const m of rawList) sel.append(new Option(m, m));
+    sel.value = agyModel;
+  }
   function renderChips() {
     for (const k of Object.keys(CHIPS)) {
       const opt = CHIPS[k].find((o) => o[0] === comp[k]) || CHIPS[k][0];
@@ -844,7 +874,17 @@
     }
     $("chip-mode").classList.toggle("chip-warn", comp.to !== "gemini" && comp.mode === "work");
     $("chip-session").classList.toggle("hidden", comp.to !== "agy");
+    renderModelSelect();
   }
+  $("modelSelect").addEventListener("change", (e) => {
+    if (comp.to === "codex") {
+      codexModel = e.target.value || "luna";
+      store.set("codexModel", codexModel);
+    } else if (comp.to === "agy") {
+      agyModel = e.target.value || "";
+      store.set("agyModel", agyModel);
+    }
+  });
   for (const k of Object.keys(CHIPS)) {
     $("chip-" + k).addEventListener("click", () => {
       const opts = CHIPS[k];
@@ -881,6 +921,7 @@
         body: JSON.stringify({
           project, to: comp.to, mode: comp.mode, body,
           session: comp.to === "agy" ? comp.session : "",
+          model: comp.to === "agy" ? agyModel : (comp.to === "codex" ? codexModel : ""),
         }),
       });
       ta.value = "";

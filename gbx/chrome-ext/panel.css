@@ -136,6 +136,7 @@ button { font: inherit; color: inherit; }
 .ask { background: var(--raise); border-radius: 8px; padding: 7px 11px 8px; }
 .meta { display: flex; align-items: baseline; gap: 5px; font-size: 0.846rem; color: var(--faint); margin-bottom: 2px; min-width: 0; }
 .meta b { font-weight: 500; color: var(--dim); }
+.meta-model { color: var(--dim); opacity: .9; }
 .meta-id { margin-left: auto; min-width: 0; font-size: 0.769rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: .75; }
 .ask-body { font-size: 1rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
@@ -213,6 +214,8 @@ textarea::placeholder { color: var(--faint); }
 .chip { background: none; border: 1px solid var(--line); color: var(--dim); font-size: 0.846rem; border-radius: 5px; padding: 1px 8px; cursor: pointer; }
 .chip:hover { color: var(--text); border-color: var(--faint); }
 .chip-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.chip-sel { max-width: 11rem; padding: 1px 6px; background: var(--raise); color: var(--dim); outline: none; text-overflow: ellipsis; }
+.chip-sel option { background: var(--raise); color: var(--text); }
 .send { margin-left: auto; background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 6px; font-size: 0.923rem; font-weight: 600; padding: 3px 12px; cursor: pointer; }
 .send:disabled { opacity: .5; cursor: default; }
 .hint { display: flex; justify-content: space-between; gap: 8px; min-width: 0; margin-top: 6px; font-size: 0.808rem; color: var(--faint); }
