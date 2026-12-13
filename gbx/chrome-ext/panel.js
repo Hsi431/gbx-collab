@@ -1,0 +1,370 @@
+(() => {
+  const API = window.location.protocol.startsWith("http")
+    ? window.location.origin
+    : "http://127.0.0.1:18789";
+
+  const el = (id) => document.getElementById(id);
+  let stateData = null;
+  let currentProject = "";
+  let selectedTicketId = "";
+  let detailData = null;
+  let activeTab = "response";
+  let liveSteps = [];
+  let es = null;
+  let toastTimer = null;
+
+  function showToast(msg) {
+    const t = el("toast");
+    t.textContent = msg;
+    t.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add("hidden"), 2500);
+  }
+
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(label || "已複製");
+    } catch {
+      showToast("剪貼簿權限受限，請手動複製");
+    }
+  }
+
+  function formatElapsed(isoStart, isoEnd) {
+    if (!isoStart) return "00:00";
+    const s = Date.parse(isoStart);
+    if (Number.isNaN(s)) return "00:00";
+    const e = isoEnd ? Date.parse(isoEnd) : Date.now();
+    const sec = Math.max(0, Math.floor((e - s) / 1000));
+    const m = String(Math.floor(sec / 60)).padStart(2, "0");
+    const r = String(sec % 60).padStart(2, "0");
+    return `${m}:${r}`;
+  }
+
+  function pillClass(state) {
+    const valid = ["idle", "pending", "running", "done", "denied", "failed", "rejected"];
+    return "pill pill-" + (valid.includes(state) ? state : "idle");
+  }
+
+  function getProject() {
+    if (!stateData || !stateData.projects.length) return null;
+    return stateData.projects.find((p) => p.name === currentProject) || stateData.projects[0];
+  }
+
+  function renderSteps(steps) {
+    const feed = el("stepFeed");
+    feed.textContent = "";
+    if (!steps || !steps.length) {
+      const hint = document.createElement("div");
+      hint.className = "empty-hint";
+      hint.textContent = "尚無工具步驟紀錄";
+      feed.appendChild(hint);
+      return;
+    }
+    for (const s of steps.slice(-25)) {
+      const row = document.createElement("div");
+      row.className = "step-row mono" + (s.denied ? " step-denied" : "");
+      const main = document.createElement("span");
+      main.className = "step-main";
+      const icon = s.denied ? "⚠️" : "⚙️";
+      const idx = s.step_index != null ? `#${s.step_index} ` : "";
+      const tgt = s.target ? ` ${s.target}` : "";
+      main.textContent = `${icon} ${idx}${s.tool_name || s.step_type || "step"}${tgt}`;
+      main.title = main.textContent;
+      const dur = document.createElement("span");
+      dur.className = "step-dur";
+      dur.textContent = typeof s.duration_seconds === "number" ? `${s.duration_seconds.toFixed(1)}s` : "";
+      row.append(main, dur);
+      feed.appendChild(row);
+    }
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function renderDetail() {
+    const pane = el("detailPane");
+    if (!detailData) {
+      pane.classList.add("hidden");
+      return;
+    }
+    pane.classList.remove("hidden");
+    const badges = el("changedBadges");
+    badges.textContent = "";
+    const changed = (detailData.status && detailData.status.changed_files) || [];
+    for (const f of changed) {
+      const b = document.createElement("span");
+      b.className = "badge mono";
+      b.textContent = f;
+      badges.appendChild(b);
+    }
+    const pre = el("detailContent");
+    if (activeTab === "response") {
+      pre.textContent = detailData.response || "(尚無回覆)";
+    } else if (activeTab === "request") {
+      pre.textContent = detailData.request || "(無工單內容)";
+    } else {
+      const lines = (detailData.steps || []).map((s) =>
+        `${s.denied ? "[DENIED]" : "[STEP]"} #${s.step_index ?? "-"} ${s.tool_name || ""} ${s.target || ""}`
+      );
+      pre.textContent = lines.length ? lines.join("\n") : "(無步驟紀錄)";
+    }
+  }
+
+  async function selectTicket(projName, tid) {
+    selectedTicketId = tid;
+    try {
+      const res = await fetch(`${API}/api/ticket?project=${encodeURIComponent(projName)}&id=${encodeURIComponent(tid)}`);
+      if (!res.ok) return;
+      detailData = await res.json();
+      liveSteps = detailData.steps || [];
+      renderSteps(liveSteps);
+      renderState();
+      renderDetail();
+    } catch {
+      // offline handled by banner
+    }
+  }
+
+  function renderState() {
+    if (!stateData) return;
+    el("offlineBanner").classList.add("hidden");
+    el("connDot").className = "dot dot-on";
+
+    const pauseBtn = el("pauseBtn");
+    pauseBtn.textContent = stateData.paused ? "恢復接單" : "暫停";
+    pauseBtn.className = stateData.paused ? "btn btn-sm btn-primary" : "btn btn-sm";
+
+    const sel = el("projectSelect");
+    const names = stateData.projects.map((p) => p.name);
+    if (!names.includes(currentProject)) currentProject = names[0] || "";
+    sel.textContent = "";
+    for (const n of names) {
+      const opt = document.createElement("option");
+      opt.value = n;
+      opt.textContent = n;
+      if (n === currentProject) opt.selected = true;
+      sel.appendChild(opt);
+    }
+
+    const proj = getProject();
+    if (!proj) return;
+
+    const latest = proj.tickets.find((t) => t.state === "running") || proj.tickets[0] || null;
+    const activeTicket = (selectedTicketId && proj.tickets.find((t) => t.id === selectedTicketId)) || latest;
+
+    if (activeTicket) {
+      el("activePill").className = pillClass(activeTicket.state);
+      el("activePill").textContent = activeTicket.state;
+      el("activeTicketId").textContent = activeTicket.id;
+      el("activeMode").textContent = activeTicket.mode || "-";
+      el("activeTimer").textContent = formatElapsed(activeTicket.started_at, activeTicket.finished_at);
+      const tok = activeTicket.usage && activeTicket.usage.total_tokens;
+      el("activeTokens").textContent = tok ? `${tok} tok` : "-";
+      if (activeTicket.recent_steps && activeTicket.recent_steps.length && !liveSteps.length) {
+        liveSteps = activeTicket.recent_steps;
+      }
+    } else {
+      el("activePill").className = pillClass("idle");
+      el("activePill").textContent = "idle";
+      el("activeTicketId").textContent = "尚無工單";
+      el("activeMode").textContent = "-";
+      el("activeTimer").textContent = "00:00";
+      el("activeTokens").textContent = "-";
+    }
+
+    const cid = (proj.session && proj.session.conversation_id) || (activeTicket && activeTicket.conversation_id) || "";
+    el("sessionCid").textContent = cid || "尚未建立";
+    el("copyAttachBtn").disabled = !cid;
+    el("resetSessionBtn").disabled = !cid;
+
+    const listEl = el("ticketList");
+    listEl.textContent = "";
+    if (!proj.tickets.length) {
+      const hint = document.createElement("div");
+      hint.className = "empty-hint";
+      hint.textContent = "此專案尚無工單";
+      listEl.appendChild(hint);
+    } else {
+      for (const t of proj.tickets) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ticket-item" + (t.id === selectedTicketId ? " selected" : "");
+        const left = document.createElement("span");
+        left.className = "ticket-item-left";
+        const pill = document.createElement("span");
+        pill.className = pillClass(t.state);
+        pill.textContent = t.state;
+        const name = document.createElement("span");
+        name.className = "ticket-id mono";
+        name.textContent = t.id;
+        left.append(pill, name);
+        const mode = document.createElement("span");
+        mode.className = "muted mono";
+        mode.textContent = `${t.to || "-"}:${t.mode || "-"}`;
+        btn.append(left, mode);
+        btn.addEventListener("click", () => selectTicket(proj.name, t.id));
+        listEl.appendChild(btn);
+      }
+    }
+
+    const rlist = el("readDirsList");
+    rlist.textContent = "";
+    if (proj.read_dirs && proj.read_dirs.length) {
+      for (const dir of proj.read_dirs) {
+        const b = document.createElement("span");
+        b.className = "badge";
+        b.textContent = dir;
+        rlist.appendChild(b);
+      }
+    } else {
+      rlist.textContent = "尚未設定（可在主機執行 gbx collab allow-read <目錄>）";
+    }
+
+    renderSteps(liveSteps);
+  }
+
+  async function refreshState() {
+    try {
+      const res = await fetch(`${API}/api/state`, { cache: "no-store" });
+      if (!res.ok) throw new Error("bad status");
+      stateData = await res.json();
+      renderState();
+    } catch {
+      el("connDot").className = "dot dot-off";
+      el("offlineBanner").classList.remove("hidden");
+    }
+  }
+
+  function connectSSE() {
+    if (es) es.close();
+    es = new EventSource(`${API}/api/stream`);
+    es.onopen = () => {
+      el("connDot").className = "dot dot-on";
+      el("offlineBanner").classList.add("hidden");
+    };
+    es.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        if (ev.project && ev.project === currentProject && (ev.event === "agy_step" || ev.event === "agy_denied")) {
+          liveSteps.push(ev);
+          if (liveSteps.length > 40) liveSteps = liveSteps.slice(-40);
+          renderSteps(liveSteps);
+        }
+        if (ev.event === "ticket_claimed") {
+          liveSteps = [];
+          selectedTicketId = ev.id || "";
+        }
+        if (["ticket_claimed", "agy_init", "ticket_done", "ticket_rejected", "daemon_state"].includes(ev.event)) {
+          refreshState();
+          if (ev.event === "ticket_done" && ev.project === currentProject && ev.id) {
+            selectTicket(ev.project, ev.id);
+          }
+        }
+      } catch {
+        // ignore malformed line
+      }
+    };
+    es.onerror = () => {
+      el("connDot").className = "dot dot-off";
+    };
+  }
+
+  el("projectSelect").addEventListener("change", (e) => {
+    currentProject = e.target.value;
+    selectedTicketId = "";
+    detailData = null;
+    liveSteps = [];
+    renderState();
+    renderDetail();
+  });
+
+  el("pauseBtn").addEventListener("click", async () => {
+    if (!stateData) return;
+    const ep = stateData.paused ? "/api/resume" : "/api/pause";
+    await fetch(`${API}${ep}`, { method: "POST" });
+    await refreshState();
+  });
+
+  el("copyRestartBtn").addEventListener("click", () => {
+    copyText("systemctl --user restart gbx-collab.service", "已複製重啟指令");
+  });
+
+  el("copyAllowReadBtn").addEventListener("click", () => {
+    copyText("gbx collab allow-read ~/path/to/legacy-repo ~/path/to/notes", "已複製 allow-read 範例");
+  });
+
+  el("copyAttachBtn").addEventListener("click", () => {
+    const proj = getProject();
+    if (!proj) return;
+    const cid = el("sessionCid").textContent;
+    if (!cid || cid === "尚未建立") return;
+    copyText(`cd ${stateData.root}/${proj.name} && agy -r ${cid}`, "已複製接手指令");
+  });
+
+  el("resetSessionBtn").addEventListener("click", async () => {
+    const proj = getProject();
+    if (!proj) return;
+    await fetch(`${API}/api/reset-session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: proj.name }),
+    });
+    showToast("已清除此專案續聊對話");
+    await refreshState();
+  });
+
+  el("compSubmitBtn").addEventListener("click", async () => {
+    const proj = getProject();
+    const body = el("compBody").value.trim();
+    if (!proj || !body) {
+      showToast("請選擇專案並輸入內容");
+      return;
+    }
+    const res = await fetch(`${API}/api/submit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        project: proj.name,
+        to: el("compTo").value,
+        mode: el("compMode").value,
+        session: el("compSession").value,
+        body,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(data.error || "送單失敗");
+      return;
+    }
+    el("compBody").value = "";
+    if (data.gemini_prompt) {
+      await copyText(data.gemini_prompt, `已建單 ${data.id} 並複製 Gemini 提示詞`);
+    } else {
+      showToast(`已派單給 agy: ${data.id}`);
+    }
+    await refreshState();
+  });
+
+  el("copyRespBtn").addEventListener("click", () => {
+    if (detailData && detailData.response) copyText(detailData.response, "已複製回覆內容");
+  });
+
+  for (const tabBtn of document.querySelectorAll(".tab")) {
+    tabBtn.addEventListener("click", () => {
+      for (const b of document.querySelectorAll(".tab")) b.classList.remove("active");
+      tabBtn.classList.add("active");
+      activeTab = tabBtn.dataset.tab;
+      renderDetail();
+    });
+  }
+
+  setInterval(() => {
+    const proj = getProject();
+    if (!proj) return;
+    const active = proj.tickets.find((t) => t.state === "running");
+    if (active) el("activeTimer").textContent = formatElapsed(active.started_at, null);
+  }, 1000);
+
+  refreshState();
+  connectSSE();
+  setInterval(refreshState, 5000);
+})();

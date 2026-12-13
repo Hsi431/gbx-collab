@@ -1,0 +1,35 @@
+# gbx-collab（繁體中文）
+
+**讓網頁版／手機版 Gemini（透過 [GemBridge](https://github.com/mingzi206-gh/GemBridge)）與本機 Antigravity (`agy`) 雙向協作的純檔案橋接器與 Chrome 雙欄側邊欄監控。**
+
+本專案基於開源的 [GemBridge](https://github.com/mingzi206-gh/GemBridge)（`mingzi206-gh/GemBridge`）延伸：GemBridge 走 Google 官方自訂 MCP（HTTPS + OAuth 2.1）連接你的 `~/Gemini_Workspace`，`gbx-collab` 則在同一份工作區裡建立 `.collab/` 工單總線與本機監控面板，完全不碰瀏覽器 Cookie 或網頁 DOM。
+
+## 核心功能
+
+- **Chrome 雙欄側邊欄（`gbx/chrome-ext/`）**：左欄留給 Gemini 網頁版對話，右欄連線本機 `127.0.0.1:18789`（SSE 即時串流），同步看 `agy` 目前狀態、計時、token、每一步工具呼叫、一鍵複製接手（`agy -r`）、重開新對話、快速派單與完整回覆檢視。
+- **手機／網頁 Gemini 自動呼叫本機 agy**：Gemini 在 `<專案>/.collab/requests/<id>.md` 寫入 `to: agy` 工單後，本機 `gbx collab daemon` 會自動原子領單、以 `--sandbox` 跑完並寫回 `status/<id>.json` 與 `responses/<id>.md`。
+- **專案續聊記憶（`--resume`）**：自動把每個專案的 `conversation_id` 存在 `.collab/session.json`，下一張工單預設沿用上下文，不必每次冷啟動重讀專案。
+- **主機端唯讀參考白名單（`gbx collab allow-read`）**：由主機端指定可跨目錄唯讀的舊專案或筆記（例如 `gbx collab allow-read ~/path/to/legacy-repo`），同時封鎖 `~`、`/`、`/etc`、`~/.ssh`、`~/.gemini` 等敏感路徑。
+- **終端即時監看與接手**：`gbx collab watch` 可即時滾動看串流，`gbx collab attach <專案>` 可直接跳進同一個 `agy` 對話接手。
+- **安全隔離**：強制 `agy --sandbox --disable-slash-commands`；`ask`/`review` 嚴格唯讀；`work` 鎖在單一專案內並封鎖 `git push`、`sudo`、`rm -rf`、`docker`、`systemctl`、`curl`、`wget`、`tmux`；含符號連結檢查、32 KiB 限制、每小時次數上限與 `gbx collab pause` 緊急開關。
+
+## 快速安裝
+
+```bash
+git clone https://github.com/Hsi431/gbx-collab.git ~/gbx-collab
+cd ~/gbx-collab
+./install.sh --service
+```
+
+如果你是用 Codex / Claude Code / Antigravity 等 Agent 幫忙架設，直接請對方讀 [`AGENTS.md`](AGENTS.md) 就會照步驟裝好並跑完測試。
+
+接著搭配 [GemBridge](https://github.com/mingzi206-gh/GemBridge) 把 `~/Gemini_Workspace` 掛上 Gemini，再到 Chrome `chrome://extensions` 開啟「開發人員模式」載入 `~/gbx-collab/gbx/chrome-ext` 即可使用雙欄側邊欄。
+
+## 驗證測試
+
+```bash
+python3 gbx/test_gbx.py
+python3 gbx/test_collab.py
+```
+
+授權：MIT License（詳見 [`LICENSE`](LICENSE)）。

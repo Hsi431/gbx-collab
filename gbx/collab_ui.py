@@ -1,0 +1,348 @@
+#!/usr/bin/python3 -P
+"""Loopback-only HTTP + SSE monitor server for gbx collab Chrome Side Panel."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+from pathlib import Path
+import threading
+import time
+from urllib.parse import parse_qs, urlparse
+
+
+def _load_collab():
+    mod_path = Path(__file__).resolve().parent / "collab.py"
+    spec = importlib.util.spec_from_file_location("gbx_collab", mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"無法載入 collab 模組: {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+collab = _load_collab()
+EXT_DIR = Path(__file__).resolve().parent / "chrome-ext"
+MAX_BODY_BYTES = 65536
+
+
+class CollabHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, handler_cls, *, root: Path, state_dir: Path):
+        self.root = root
+        self.state_dir = state_dir
+        super().__init__(server_address, handler_cls)
+
+
+def _read_steps(collab_dir: Path, ticket_id: str) -> list[dict]:
+    log_path = collab_dir / "logs" / f"{ticket_id}.jsonl"
+    if not log_path.is_file() or log_path.is_symlink():
+        return []
+    steps: list[dict] = []
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            steps.append(obj)
+    return steps
+
+
+def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
+    paused = (state_dir / "collab.paused").exists()
+    cfg = collab.load_config(state_dir)
+    projects: list[dict] = []
+    if root.is_dir() and not root.is_symlink():
+        for entry in sorted(root.iterdir()):
+            if entry.name.startswith((".", "-")) or entry.is_symlink() or not entry.is_dir():
+                continue
+            if not collab.VALID_PROJECT.fullmatch(entry.name):
+                continue
+            tickets = collab.project_status(entry)
+            tickets.sort(key=lambda r: (str(r.get("started_at") or ""), str(r.get("id") or "")), reverse=True)
+            tickets = tickets[:30]
+            for t in tickets:
+                if t.get("state") == "running" and collab.VALID_ID.fullmatch(str(t.get("id", ""))):
+                    t["recent_steps"] = _read_steps(entry / ".collab", str(t["id"]))[-12:]
+            projects.append({
+                "name": entry.name,
+                "session": collab.read_project_session(entry),
+                "read_dirs": [str(p) for p in collab.effective_read_dirs(entry.name, cfg)],
+                "tickets": tickets,
+            })
+    return {
+        "paused": paused,
+        "port": port,
+        "root": str(root),
+        "config": cfg,
+        "projects": projects,
+    }
+
+
+class CollabUIHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def _port(self) -> int:
+        return int(self.server.server_address[1])
+
+    def _allowed_origin(self) -> tuple[bool, str | None]:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True, None
+        p = self._port()
+        if origin.startswith("chrome-extension://") or origin in (f"http://127.0.0.1:{p}", f"http://localhost:{p}"):
+            return True, origin
+        return False, origin
+
+    def _check_security(self) -> str | None:
+        host = (self.headers.get("Host") or "").strip().lower()
+        p = self._port()
+        if host not in (f"127.0.0.1:{p}", f"localhost:{p}"):
+            self._send_json(403, {"error": "forbidden host"}, origin=None)
+            return None
+        ok, origin = self._allowed_origin()
+        if not ok:
+            self._send_json(403, {"error": "forbidden origin"}, origin=None)
+            return None
+        return origin or ""
+
+    def _send_cors(self, origin: str | None) -> None:
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _send_json(self, status: int, data: dict, *, origin: str | None) -> None:
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self._send_cors(origin)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_static(self, filename: str, content_type: str, *, origin: str) -> None:
+        target = EXT_DIR / filename
+        if not target.is_file() or target.is_symlink():
+            self._send_json(404, {"error": "not found"}, origin=origin or None)
+            return
+        raw = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self._send_cors(origin or None)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json_body(self) -> dict | None:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            return None
+        if length <= 0 or length > MAX_BODY_BYTES:
+            return None
+        raw = self.rfile.read(length)
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def do_OPTIONS(self) -> None:
+        origin = self._check_security()
+        if origin is None:
+            return
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self._send_cors(origin or None)
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        origin = self._check_security()
+        if origin is None:
+            return
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/":
+            self._send_static("panel.html", "text/html; charset=utf-8", origin=origin)
+            return
+        if path == "/panel.css":
+            self._send_static("panel.css", "text/css; charset=utf-8", origin=origin)
+            return
+        if path == "/panel.js":
+            self._send_static("panel.js", "application/javascript; charset=utf-8", origin=origin)
+            return
+        if path == "/api/state":
+            payload = build_state_payload(self.server.root, self.server.state_dir, self._port())
+            self._send_json(200, payload, origin=origin or None)
+            return
+        if path == "/api/ticket":
+            qs = parse_qs(parsed.query)
+            proj_name = (qs.get("project") or [""])[0]
+            tid = (qs.get("id") or [""])[0]
+            try:
+                proj = collab.safe_project_dir(proj_name, root=self.server.root)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)}, origin=origin or None)
+                return
+            if not collab.VALID_ID.fullmatch(tid):
+                self._send_json(400, {"error": "無效的工單 id"}, origin=origin or None)
+                return
+            cdir = proj / ".collab"
+            req_f = cdir / "requests" / f"{tid}.md"
+            st_f = cdir / "status" / f"{tid}.json"
+            resp_f = cdir / "responses" / f"{tid}.md"
+            req_text = req_f.read_text(encoding="utf-8", errors="replace") if req_f.is_file() and not req_f.is_symlink() else ""
+            resp_text = resp_f.read_text(encoding="utf-8", errors="replace") if resp_f.is_file() and not resp_f.is_symlink() else ""
+            st_data = None
+            if st_f.is_file() and not st_f.is_symlink():
+                try:
+                    st_data = json.loads(st_f.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    st_data = None
+            self._send_json(200, {
+                "project": proj_name,
+                "id": tid,
+                "request": req_text,
+                "status": st_data,
+                "response": resp_text,
+                "steps": _read_steps(cdir, tid),
+            }, origin=origin or None)
+            return
+        if path == "/api/stream":
+            self._handle_sse(origin=origin or None)
+            return
+        self._send_json(404, {"error": "not found"}, origin=origin or None)
+
+    def _handle_sse(self, *, origin: str | None) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self._send_cors(origin)
+        self.end_headers()
+
+        stream_path = self.server.state_dir / "collab-stream.jsonl"
+        pos = 0
+        ino = None
+        try:
+            if stream_path.is_file():
+                lines = stream_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                for line in lines[-40:]:
+                    if line.strip():
+                        self.wfile.write(f"data: {line}\n\n".encode("utf-8"))
+                st = stream_path.stat()
+                pos = st.st_size
+                ino = st.st_ino
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+
+            last_ping = time.monotonic()
+            while True:
+                sent = False
+                if stream_path.is_file():
+                    st = stream_path.stat()
+                    if ino != st.st_ino or st.st_size < pos:
+                        pos = 0
+                        ino = st.st_ino
+                    if st.st_size > pos:
+                        with stream_path.open("r", encoding="utf-8", errors="replace") as fh:
+                            fh.seek(pos)
+                            for line in fh:
+                                s = line.strip()
+                                if s:
+                                    self.wfile.write(f"data: {s}\n\n".encode("utf-8"))
+                                    sent = True
+                            pos = fh.tell()
+                now = time.monotonic()
+                if now - last_ping >= 15.0:
+                    self.wfile.write(b": keepalive\n\n")
+                    sent = True
+                    last_ping = now
+                if sent:
+                    self.wfile.flush()
+                time.sleep(0.3)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+    def do_POST(self) -> None:
+        origin = self._check_security()
+        if origin is None:
+            return
+        path = urlparse(self.path).path
+        sdir = self.server.state_dir
+        if path == "/api/pause":
+            sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            (sdir / "collab.paused").write_text(collab._now_iso() + "\n", encoding="utf-8")
+            collab.append_stream(sdir, {"event": "daemon_state", "paused": True})
+            self._send_json(200, {"paused": True}, origin=origin or None)
+            return
+        if path == "/api/resume":
+            (sdir / "collab.paused").unlink(missing_ok=True)
+            collab.append_stream(sdir, {"event": "daemon_state", "paused": False})
+            self._send_json(200, {"paused": False}, origin=origin or None)
+            return
+        body = self._read_json_body()
+        if body is None:
+            self._send_json(400, {"error": "無效的 JSON 內容"}, origin=origin or None)
+            return
+        if path == "/api/reset-session":
+            proj_name = str(body.get("project") or "")
+            try:
+                proj = collab.safe_project_dir(proj_name, root=self.server.root)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)}, origin=origin or None)
+                return
+            collab.clear_project_session(proj)
+            self._send_json(200, {"ok": True, "project": proj_name}, origin=origin or None)
+            return
+        if path == "/api/submit":
+            proj_name = str(body.get("project") or "")
+            to = str(body.get("to") or "agy")
+            mode = str(body.get("mode") or "work")
+            text = str(body.get("body") or "")
+            scope = str(body.get("scope") or "")
+            session = str(body.get("session") or "")
+            try:
+                proj = collab.safe_project_dir(proj_name, root=self.server.root)
+                tid, _ = collab.submit_ticket(
+                    proj, to=to, sender="human", mode=mode, body=text, scope=scope, session=session,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)}, origin=origin or None)
+                return
+            gemini_prompt = ""
+            if to == "gemini":
+                gemini_prompt = (
+                    f"請透過 Gembridge 讀取 /workspace/{proj_name}/.collab/requests/{tid}.md 與 "
+                    f"/workspace/{proj_name}/.collab/HANDOFF.md，完成後把結果寫回 "
+                    f"/workspace/{proj_name}/.collab/responses/{tid}.md 並更新 HANDOFF.md。"
+                )
+            self._send_json(200, {"ok": True, "id": tid, "gemini_prompt": gemini_prompt}, origin=origin or None)
+            return
+        self._send_json(404, {"error": "not found"}, origin=origin or None)
+
+
+def start_server(
+    root: Path | None = None,
+    state_dir: Path | None = None,
+    port: int = collab.DEFAULT_UI_PORT,
+) -> tuple[CollabHTTPServer, threading.Thread]:
+    base = collab.ROOT if root is None else root
+    sdir = collab.STATE if state_dir is None else state_dir
+    httpd = CollabHTTPServer(("127.0.0.1", port), CollabUIHandler, root=base, state_dir=sdir)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
+    thread.start()
+    return httpd, thread

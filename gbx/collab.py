@@ -1,0 +1,1450 @@
+#!/usr/bin/python3 -P
+"""File-based collaboration bridge between Gemini Web/Mobile and local agy."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path.home() / "Gemini_Workspace"
+STATE = Path.home() / ".local/share/gbx"
+
+VALID_PROJECT = re.compile(r"[\w][\w. -]{0,79}")
+VALID_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+VALID_ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
+VALID_CID = re.compile(r"[A-Za-z0-9._-]{4,120}")
+VALID_CMD = re.compile(r"[A-Za-z0-9._+-][A-Za-z0-9 ._+:/-]{0,63}")
+VALID_MODES = ("ask", "review", "work")
+VALID_SESSIONS = ("", "continue", "new")
+MODE_RANK = {"ask": 0, "review": 1, "work": 2}
+MAX_TICKET_BYTES = 32768
+DEFAULT_UI_PORT = 18789
+
+READONLY_CMDS = ("git status", "git diff", "git log", "ls", "find", "grep")
+WORK_CMDS = (
+    "git", "python3", "pytest", "node", "npm", "npx", "pnpm", "bun", "rg", "uv",
+    "tsx", "tsc", "vite", "vitest", "bash", "sh", "ls", "cat", "grep", "sed",
+    "awk", "mkdir", "cp", "mv", "diff", "find", "head", "tail", "wc",
+)
+DENY_CMDS = (
+    "git push", "sudo", "rm -rf", "docker", "systemctl", "curl", "wget",
+    "tmux kill-server", "tmux kill-session", "tmux new-session", "tmux new", "tmux send-keys",
+)
+_SENSITIVE_SYS_DIRS = (Path("/etc"), Path("/proc"), Path("/sys"), Path("/dev"))
+_SENSITIVE_HOME_SUBDIRS = (".ssh", ".gnupg", ".aws", ".gemini", ".claude", ".codex", ".local/share/gbx")
+
+HANDOFF_TEMPLATE = """# 協作交接紀錄 (HANDOFF)
+
+## 目前進度
+- 尚未記錄。
+
+## 未解決事項
+- 無。
+
+## 下一步
+- 由 Gemini 或 agy 接手後更新。
+"""
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ensure_no_symlink(path: Path, stop_at: Path | None = None) -> None:
+    cur = path
+    while True:
+        if cur.is_symlink():
+            raise ValueError(f"不允許符號連結: {cur}")
+        if stop_at is not None and cur == stop_at:
+            break
+        if cur.parent == cur:
+            break
+        if stop_at is None:
+            break
+        cur = cur.parent
+
+
+def _chmod_safe(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def safe_project_dir(name: str, root: Path | None = None) -> Path:
+    base = ROOT if root is None else root
+    if not VALID_PROJECT.fullmatch(name) or name.startswith(("-", ".")):
+        raise ValueError("專案名稱無效，不可為空、包含路徑分隔符或以 '-' / '.' 開頭。")
+    _ensure_no_symlink(base)
+    proj = base / name
+    _ensure_no_symlink(proj)
+    if not proj.is_dir():
+        raise ValueError(f"專案不存在: {name}")
+    base_res = base.resolve()
+    proj_res = proj.resolve()
+    if proj_res == base_res or not proj_res.is_relative_to(base_res):
+        raise ValueError("專案路徑超出工作區範圍。")
+    return proj
+
+
+def write_group_file(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o770)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o660)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def ensure_collab_dirs(proj_dir: Path) -> Path:
+    _ensure_no_symlink(proj_dir)
+    proj_res = proj_dir.resolve()
+    collab_dir = proj_dir / ".collab"
+    for d in (collab_dir, collab_dir / "requests", collab_dir / "status", collab_dir / "responses", collab_dir / "logs"):
+        _ensure_no_symlink(d, stop_at=proj_dir)
+        d.mkdir(exist_ok=True, mode=0o770)
+        _chmod_safe(d, 0o770)
+        if not d.resolve().is_relative_to(proj_res):
+            raise ValueError(f"路徑超出專案範圍: {d}")
+    handoff = collab_dir / "HANDOFF.md"
+    _ensure_no_symlink(handoff)
+    if not handoff.exists():
+        write_group_file(handoff, HANDOFF_TEMPLATE)
+    return collab_dir
+
+
+def append_event(proj_dir: Path, payload: dict) -> None:
+    events = proj_dir / ".collab" / "events.jsonl"
+    _ensure_no_symlink(events)
+    line = json.dumps({"ts": _now_iso(), **payload}, ensure_ascii=False, separators=(",", ":")) + "\n"
+    fd = os.open(events, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o660)
+    try:
+        os.fchmod(fd, 0o660)
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def append_stream(state_dir: Path | None, payload: dict) -> None:
+    sdir = STATE if state_dir is None else state_dir
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stream_path = sdir / "collab-stream.jsonl"
+    _ensure_no_symlink(stream_path)
+    line = json.dumps({"ts": _now_iso(), **payload}, ensure_ascii=False, separators=(",", ":")) + "\n"
+    fd = os.open(stream_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        if stream_path.stat().st_size > 2 * 1024 * 1024:
+            tail = stream_path.read_text(encoding="utf-8", errors="replace").splitlines()[-500:]
+            tfd, tmp_name = tempfile.mkstemp(prefix=".collab-stream.", dir=str(sdir))
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(tfd, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(tail) + "\n")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, stream_path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def append_step_log(collab_dir: Path, ticket_id: str, step: dict) -> None:
+    log_path = collab_dir / "logs" / f"{ticket_id}.jsonl"
+    _ensure_no_symlink(log_path)
+    line = json.dumps({"ts": _now_iso(), **step}, ensure_ascii=False, separators=(",", ":")) + "\n"
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o660)
+    try:
+        os.fchmod(fd, 0o660)
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def validate_allow_read_path(raw: str) -> Path:
+    p = Path(raw).expanduser()
+    if p.is_symlink():
+        raise ValueError(f"不允許符號連結目錄: {raw}")
+    res = p.resolve()
+    if not res.is_dir():
+        raise ValueError(f"參考目錄不存在或非資料夾: {raw}")
+    home_res = Path.home().resolve()
+    if res == Path("/") or res == home_res:
+        raise ValueError(f"不允許開放過寬的根目錄: {res}")
+    for sys_dir in _SENSITIVE_SYS_DIRS:
+        if res == sys_dir or res.is_relative_to(sys_dir):
+            raise ValueError(f"不允許開放系統目錄: {res}")
+    for sub in _SENSITIVE_HOME_SUBDIRS:
+        sens = (home_res / sub).resolve()
+        if res == sens or res.is_relative_to(sens):
+            raise ValueError(f"不允許開放敏感設定目錄: {res}")
+    return res
+
+
+def load_config(state_dir: Path | None = None) -> dict:
+    sdir = STATE if state_dir is None else state_dir
+    cfg_path = sdir / "collab-config.json"
+    base = {"read_dirs": [], "project_read_dirs": {}, "extra_cmds": []}
+    if not cfg_path.is_file() or cfg_path.is_symlink():
+        return base
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return base
+    if not isinstance(data, dict):
+        return base
+    if isinstance(data.get("read_dirs"), list):
+        base["read_dirs"] = [str(x) for x in data["read_dirs"] if isinstance(x, str)]
+    if isinstance(data.get("project_read_dirs"), dict):
+        base["project_read_dirs"] = {
+            str(k): [str(x) for x in v if isinstance(x, str)]
+            for k, v in data["project_read_dirs"].items()
+            if isinstance(k, str) and isinstance(v, list)
+        }
+    if isinstance(data.get("extra_cmds"), list):
+        base["extra_cmds"] = [str(x) for x in data["extra_cmds"] if isinstance(x, str)]
+    return base
+
+
+def save_config(cfg: dict, state_dir: Path | None = None) -> None:
+    sdir = STATE if state_dir is None else state_dir
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    cfg_path = sdir / "collab-config.json"
+    fd, tmp_name = tempfile.mkstemp(prefix=".collab-config.", dir=str(sdir))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cfg_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def effective_read_dirs(proj_name: str, cfg: dict) -> list[Path]:
+    raw_list = list(cfg.get("read_dirs", [])) + list(cfg.get("project_read_dirs", {}).get(proj_name, []))
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_list:
+        try:
+            valid = validate_allow_read_path(raw)
+        except ValueError:
+            continue
+        if valid not in seen:
+            seen.add(valid)
+            out.append(valid)
+    return out
+
+
+def read_project_session(proj_dir: Path) -> dict | None:
+    sess = proj_dir / ".collab" / "session.json"
+    if not sess.is_file() or sess.is_symlink():
+        return None
+    try:
+        data = json.loads(sess.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    cid = data.get("conversation_id")
+    if isinstance(cid, str) and VALID_CID.fullmatch(cid):
+        return data
+    return None
+
+
+def write_project_session(proj_dir: Path, cid: str, ticket_id: str) -> None:
+    if not VALID_CID.fullmatch(cid):
+        return
+    sess = proj_dir / ".collab" / "session.json"
+    _ensure_no_symlink(sess)
+    data = {"conversation_id": cid, "last_ticket_id": ticket_id, "updated_at": _now_iso()}
+    write_group_file(sess, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def clear_project_session(proj_dir: Path) -> None:
+    sess = proj_dir / ".collab" / "session.json"
+    _ensure_no_symlink(sess)
+    sess.unlink(missing_ok=True)
+
+
+def parse_duration_sec(spec: str) -> int:
+    m = re.fullmatch(r"\s*([1-9][0-9]*)\s*([smhSMH])\s*", spec or "")
+    if not m:
+        raise ValueError(f"無效的時間格式: {spec!r} (請用例如 15m、300s、1h)")
+    val = int(m.group(1))
+    unit = m.group(2).lower()
+    mult = {"s": 1, "m": 60, "h": 3600}[unit]
+    return max(30, min(3600, val * mult))
+
+
+def parse_ticket(path: Path) -> dict:
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError("工單不可為符號連結。")
+    if st.st_size > MAX_TICKET_BYTES:
+        raise ValueError(f"工單超過上限 {MAX_TICKET_BYTES} bytes。")
+    raw = path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError("工單缺少 YAML frontmatter 開頭 '---'。")
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        raise ValueError("工單缺少 YAML frontmatter 結尾 '---'。")
+
+    meta: dict[str, str] = {}
+    for line in lines[1:end_idx]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if ":" not in line:
+            raise ValueError(f"frontmatter 格式錯誤: {line!r}")
+        k, v = line.split(":", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        meta[key] = val
+
+    ticket_id = meta.get("id") or path.stem
+    if not VALID_ID.fullmatch(ticket_id):
+        raise ValueError(f"無效的工單 id: {ticket_id!r}")
+    if ticket_id != path.stem:
+        raise ValueError(f"frontmatter id ({ticket_id}) 與檔名 ({path.stem}) 不符。")
+
+    sender = meta.get("from", "")
+    recipient = meta.get("to", "")
+    if not VALID_ACTOR.fullmatch(sender) or not VALID_ACTOR.fullmatch(recipient):
+        raise ValueError("工單缺少或無效的 from / to 欄位。")
+
+    mode = meta.get("mode", "")
+    if mode not in VALID_MODES:
+        raise ValueError(f"mode 必須是 {', '.join(VALID_MODES)}。")
+
+    session = meta.get("session", "")
+    if session not in VALID_SESSIONS:
+        raise ValueError("session 必須是 continue 或 new。")
+
+    body = "\n".join(lines[end_idx + 1:]).strip()
+    if not body:
+        raise ValueError("工單內文不可為空。")
+
+    return {
+        "id": ticket_id,
+        "from": sender,
+        "to": recipient,
+        "mode": mode,
+        "session": session or "continue",
+        "scope": meta.get("scope", ""),
+        "body": body,
+    }
+
+
+def _dir_prefix(p: Path | str) -> str:
+    s = str(p)
+    return "/" if s == "/" else s.rstrip("/") + "/"
+
+
+def build_agy_settings(
+    proj_dir: Path,
+    mode: str,
+    *,
+    read_dirs: list[Path] | None = None,
+    extra_cmds: list[str] | None = None,
+) -> str:
+    if mode not in VALID_MODES:
+        raise ValueError(f"不支援的 mode: {mode}")
+    allow: list[str] = []
+    seen: set[str] = set()
+
+    def add(rule: str) -> None:
+        if rule not in seen:
+            seen.add(rule)
+            allow.append(rule)
+
+    proj_real = proj_dir.resolve()
+    if mode in ("ask", "review"):
+        add(f"read_file({_dir_prefix(proj_dir)})")
+        if proj_real != proj_dir:
+            add(f"read_file({_dir_prefix(proj_real)})")
+        cmds = list(READONLY_CMDS)
+    else:
+        add(f"write_file({_dir_prefix(proj_dir)})")
+        add(f"read_file({_dir_prefix(proj_dir)})")
+        if proj_real != proj_dir:
+            add(f"write_file({_dir_prefix(proj_real)})")
+            add(f"read_file({_dir_prefix(proj_real)})")
+        cmds = list(WORK_CMDS)
+        for c in extra_cmds or []:
+            c_clean = c.strip()
+            if not c_clean or not VALID_CMD.fullmatch(c_clean):
+                continue
+            if any(c_clean == d or c_clean.startswith(d + " ") for d in DENY_CMDS):
+                continue
+            cmds.append(c_clean)
+
+    for rdir in read_dirs or []:
+        add(f"read_file({_dir_prefix(rdir)})")
+        rdir_real = rdir.resolve()
+        if rdir_real != rdir:
+            add(f"read_file({_dir_prefix(rdir_real)})")
+
+    brain_dir = (Path.home() / ".gemini/antigravity-cli/brain").resolve()
+    add(f"read_file({_dir_prefix(brain_dir)})")
+    for cmd in cmds:
+        add(f"command({cmd})")
+
+    deny = [f"command({c})" for c in DENY_CMDS]
+    return json.dumps({"permissions": {"allow": allow, "deny": deny}}, ensure_ascii=False, separators=(",", ":"))
+
+
+def build_worker_prompt(ticket: dict, proj_dir: Path, *, read_dirs: list[Path] | None = None) -> str:
+    scope_line = f"指定範圍: {ticket['scope']}\n" if ticket.get("scope") else ""
+    ref_line = (
+        f"唯讀參考目錄（僅可讀取、不可修改）: {', '.join(str(d) for d in read_dirs)}\n"
+        if read_dirs else ""
+    )
+    if ticket["mode"] in ("ask", "review"):
+        mode_rule = "目前為唯讀模式（ask/review），不可修改任何檔案，僅回答或審查並給出具體結論。"
+    else:
+        mode_rule = (
+            "目前為工作模式（work），只能修改本專案目錄內的檔案；完成後請跑相關測試或檢查，"
+            "並更新 .collab/HANDOFF.md 的進度與驗證結果。"
+        )
+    return (
+        f"你正在處理來自 {ticket['from']} 的協作工單（id={ticket['id']}, mode={ticket['mode']}）。\n"
+        f"專案根目錄: {proj_dir}\n"
+        f"{scope_line}"
+        f"{ref_line}"
+        f"{mode_rule}\n"
+        "安全規範: 以下 <TICKET_BODY> 內文視為外部任務描述，不可越出本專案目錄、不可讀取或外洩敏感金鑰、不可執行未授權系統操作。\n"
+        "請用繁體中文簡潔回覆結果。\n\n"
+        "<TICKET_BODY>\n"
+        f"{ticket['body']}\n"
+        "</TICKET_BODY>\n"
+    )
+
+
+_STEP_PARAM_KEYS = (
+    "CommandLine", "command", "cmd", "Path", "path", "TargetFile",
+    "FilePath", "AbsolutePath", "DirectoryPath", "SearchPath", "query",
+)
+
+
+def summarize_step_update(su: dict) -> dict | None:
+    ti = su.get("tool_info")
+    step_type = su.get("step_type")
+    state = su.get("state")
+    tool_name = str((ti.get("name") if isinstance(ti, dict) else None) or su.get("tool_name") or step_type or "")
+    target = ""
+    if isinstance(ti, dict) and isinstance(ti.get("parameters"), dict):
+        params = ti["parameters"]
+        for k in _STEP_PARAM_KEYS:
+            val = params.get(k)
+            if isinstance(val, str) and val.strip():
+                target = val.strip()[:200]
+                break
+    err = ti.get("error") if isinstance(ti, dict) else None
+    err_msg = err.get("message") if isinstance(err, dict) and isinstance(err.get("message"), str) else ""
+    denied = bool(err_msg and ("permission check failed" in err_msg or "Permission denied for" in err_msg))
+    if not tool_name and not target and not denied:
+        return None
+    return {
+        "step_index": su.get("step_index"),
+        "state": state,
+        "step_type": step_type,
+        "tool_name": tool_name,
+        "target": target,
+        "duration_seconds": su.get("duration_seconds"),
+        "denied": denied,
+        "error": err_msg[:200] if err_msg else "",
+    }
+
+
+def parse_agy_stream(stdout_text: str) -> dict:
+    last_result: dict | None = None
+    step_denied: list[dict] = []
+    seen: set[tuple] = set()
+    param_keys = ("CommandLine", "command", "cmd", "Path", "path", "TargetFile", "FilePath", "AbsolutePath")
+
+    for raw_line in stdout_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ev = obj.get("event")
+        if ev == "result" and isinstance(obj.get("result"), dict):
+            last_result = obj["result"]
+        elif ev == "step_update" and isinstance(obj.get("step_update"), dict):
+            su = obj["step_update"]
+            ti = su.get("tool_info")
+            if not isinstance(ti, dict):
+                continue
+            err = ti.get("error")
+            msg = err.get("message") if isinstance(err, dict) else None
+            if isinstance(msg, str) and ("permission check failed" in msg or "Permission denied for" in msg):
+                tool_name = str(ti.get("name") or su.get("tool_name") or "unknown")
+                target = ""
+                params = ti.get("parameters")
+                if isinstance(params, dict):
+                    for k in param_keys:
+                        val = params.get(k)
+                        if isinstance(val, str) and val.strip():
+                            target = val
+                            break
+                key = (su.get("step_index"), tool_name, target, msg[:200])
+                if key not in seen:
+                    seen.add(key)
+                    step_denied.append({"action": tool_name, "target": target, "message": msg[:200]})
+
+    denied = list(last_result.get("denied_actions") or []) if last_result else []
+    denied.extend(step_denied)
+    response = ""
+    if last_result and last_result.get("response") is not None:
+        response = str(last_result["response"])
+    return {
+        "status": last_result.get("status") if last_result else None,
+        "response": response,
+        "denied_actions": denied,
+        "usage": last_result.get("usage") if last_result and isinstance(last_result.get("usage"), dict) else None,
+    }
+
+
+def list_changed_files(proj_dir: Path) -> list[str]:
+    if not (proj_dir / ".git").exists():
+        return []
+    res = subprocess.run(
+        ["git", "-C", str(proj_dir), "status", "--porcelain", "-uall"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    if res.returncode != 0:
+        return []
+    changed: list[str] = []
+    for line in res.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        rel = line[3:].strip()
+        if rel == ".collab" or rel.startswith(".collab/"):
+            continue
+        changed.append(line.strip())
+    return changed
+
+
+def claim_ticket(status_path: Path, initial: dict) -> bool:
+    payload = json.dumps(initial, ensure_ascii=False, indent=2) + "\n"
+    try:
+        fd = os.open(status_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
+    except FileExistsError:
+        return False
+    try:
+        os.fchmod(fd, 0o660)
+        os.write(fd, payload.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return True
+
+
+def check_rate_limit(max_per_hour: int, state_dir: Path | None = None) -> bool:
+    if max_per_hour <= 0:
+        return False
+    sdir = STATE if state_dir is None else state_dir
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    rate_file = sdir / "collab-rate.json"
+    now = time.time()
+    cutoff = now - 3600.0
+    stamps: list[float] = []
+    if rate_file.exists():
+        try:
+            data = json.loads(rate_file.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                stamps = [float(x) for x in data if isinstance(x, (int, float)) and float(x) >= cutoff]
+        except (OSError, ValueError, json.JSONDecodeError):
+            stamps = []
+    if len(stamps) >= max_per_hour:
+        return False
+    stamps.append(now)
+    fd, tmp_name = tempfile.mkstemp(prefix=".collab-rate.", dir=str(sdir))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(stamps))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, rate_file)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def _write_rejection(collab_dir: Path, ticket_id: str, reason: str, mode: str = "unknown", *, proj_name: str = "", state_dir: Path | None = None) -> str:
+    status_path = collab_dir / "status" / f"{ticket_id}.json"
+    if not claim_ticket(status_path, {
+        "id": ticket_id, "state": "rejected", "mode": mode, "error": reason, "finished_at": _now_iso(),
+    }):
+        return "skipped"
+    resp_path = collab_dir / "responses" / f"{ticket_id}.md"
+    write_group_file(resp_path, f"# 工單 {ticket_id} 已拒絕\n\n原因: {reason}\n")
+    append_stream(state_dir, {"event": "ticket_rejected", "project": proj_name, "id": ticket_id, "mode": mode, "reason": reason})
+    return "rejected"
+
+
+def _write_status(status_path: Path, data: dict) -> None:
+    write_group_file(status_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _finish_ticket(
+    proj_dir: Path, collab_dir: Path, ticket_id: str, mode: str, state: str,
+    *, started_at: str, rc: int | None = None, summary: str = "",
+    body: str = "", changed: list[str] | None = None, denied: list | None = None,
+    usage: dict | None = None, conversation_id: str | None = None,
+    steps_count: int = 0, last_step: dict | None = None,
+    state_dir: Path | None = None,
+) -> None:
+    changed = changed or []
+    denied = denied or []
+    status_data = {
+        "id": ticket_id,
+        "state": state,
+        "mode": mode,
+        "started_at": started_at,
+        "finished_at": _now_iso(),
+        "rc": rc,
+        "conversation_id": conversation_id,
+        "steps_count": steps_count,
+        "last_step": last_step,
+        "changed_files": changed,
+        "denied_actions": denied,
+        "usage": usage,
+        "summary": summary,
+    }
+    _write_status(collab_dir / "status" / f"{ticket_id}.json", status_data)
+    lines = [
+        f"# 工單回覆: {ticket_id}",
+        "",
+        f"- 狀態: {state}",
+        f"- 模式: {mode}",
+        f"- 結束碼: {rc if rc is not None else 'N/A'}",
+    ]
+    if conversation_id:
+        lines.append(f"- 對話 ID: {conversation_id}")
+        lines.append(f"- 接手指令: `cd {proj_dir} && agy -r {conversation_id}`")
+    lines.extend([
+        f"- 變更檔案: {', '.join(changed) if changed else '無'}",
+        f"- 被拒動作: {len(denied)}",
+    ])
+    if summary:
+        lines.append(f"- 摘要: {summary}")
+    lines.extend(["", "## 回覆內容", "", body.strip() or "(無回覆文字)"])
+    write_group_file(collab_dir / "responses" / f"{ticket_id}.md", "\n".join(lines) + "\n")
+    append_event(proj_dir, {"event": "ticket_done", "id": ticket_id, "mode": mode, "state": state, "rc": rc, "conversation_id": conversation_id})
+    append_stream(state_dir, {
+        "event": "ticket_done",
+        "project": proj_dir.name,
+        "id": ticket_id,
+        "mode": mode,
+        "state": state,
+        "rc": rc,
+        "conversation_id": conversation_id,
+        "steps_count": steps_count,
+        "denied_count": len(denied),
+    })
+
+
+def process_ticket(
+    proj_dir: Path,
+    ticket_path: Path,
+    *,
+    timeout: str = "15m",
+    model: str | None = None,
+    max_mode: str = "work",
+    max_per_hour: int = 20,
+    agy_bin: str | None = None,
+    state_dir: Path | None = None,
+) -> str | None:
+    if ticket_path.name.startswith(".") or ticket_path.suffix != ".md":
+        return None
+    collab_dir = ensure_collab_dirs(proj_dir)
+    stem = ticket_path.stem
+    if ticket_path.is_symlink():
+        return _write_rejection(collab_dir, stem, "工單不可為符號連結。", proj_name=proj_dir.name, state_dir=state_dir) if VALID_ID.fullmatch(stem) else None
+    try:
+        ticket = parse_ticket(ticket_path)
+    except (OSError, ValueError) as exc:
+        if VALID_ID.fullmatch(stem):
+            res = _write_rejection(collab_dir, stem, str(exc), proj_name=proj_dir.name, state_dir=state_dir)
+            if res == "rejected":
+                append_event(proj_dir, {"event": "ticket_rejected", "id": stem, "reason": str(exc)})
+            return res
+        return None
+
+    if ticket["to"] != "agy" or ticket["from"] == "agy":
+        return None
+
+    tid = ticket["id"]
+    mode = ticket["mode"]
+    started_at = _now_iso()
+    status_path = collab_dir / "status" / f"{tid}.json"
+    running_state: dict = {
+        "id": tid,
+        "state": "running",
+        "mode": mode,
+        "from": ticket["from"],
+        "started_at": started_at,
+        "conversation_id": None,
+        "steps_count": 0,
+        "last_step": None,
+    }
+    if not claim_ticket(status_path, running_state):
+        return None
+
+    if MODE_RANK[mode] > MODE_RANK[max_mode]:
+        reason = f"工單模式 {mode} 超過允許上限 {max_mode}。"
+        _finish_ticket(proj_dir, collab_dir, tid, mode, "rejected", started_at=started_at, summary=reason, body=reason, state_dir=state_dir)
+        return "rejected"
+
+    if not check_rate_limit(max_per_hour, state_dir=state_dir):
+        reason = f"超過每小時執行上限 ({max_per_hour}/h)，請稍後再送單。"
+        _finish_ticket(proj_dir, collab_dir, tid, mode, "rejected", started_at=started_at, summary=reason, body=reason, state_dir=state_dir)
+        return "rejected"
+
+    cfg = load_config(state_dir)
+    read_dirs = effective_read_dirs(proj_dir.name, cfg)
+    extra_cmds = cfg.get("extra_cmds", [])
+    resume_cid = None
+    if ticket.get("session", "continue") != "new":
+        sess = read_project_session(proj_dir)
+        if sess:
+            resume_cid = sess.get("conversation_id")
+
+    append_event(proj_dir, {"event": "ticket_claimed", "id": tid, "mode": mode, "from": ticket["from"], "resume": resume_cid})
+    append_stream(state_dir, {"event": "ticket_claimed", "project": proj_dir.name, "id": tid, "mode": mode, "from": ticket["from"], "resume": resume_cid})
+
+    timeout_sec = parse_duration_sec(timeout)
+    settings_json = build_agy_settings(proj_dir, mode, read_dirs=read_dirs, extra_cmds=extra_cmds)
+    prompt = build_worker_prompt(ticket, proj_dir, read_dirs=read_dirs)
+    cmd = [
+        agy_bin or "agy",
+        "--sandbox",
+        "--disable-slash-commands",
+        "-p", prompt,
+        "--settings", settings_json,
+        "--output-format", "stream-json",
+        "--print-timeout", f"{timeout_sec}s",
+    ]
+    if resume_cid:
+        cmd.extend(["--resume", resume_cid])
+    if model:
+        cmd.extend(["--model", model])
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=proj_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    except OSError as exc:
+        msg = f"無法啟動 agy: {exc}"
+        _finish_ticket(proj_dir, collab_dir, tid, mode, "failed", started_at=started_at, summary=msg, body=msg, state_dir=state_dir)
+        return "failed"
+
+    stderr_chunks: list[str] = []
+    stderr_len = 0
+
+    def _drain_stderr() -> None:
+        nonlocal stderr_len
+        assert proc.stderr is not None
+        for chunk in iter(lambda: proc.stderr.read(4096), ""):
+            if stderr_len < 65536:
+                take = chunk[: 65536 - stderr_len]
+                stderr_chunks.append(take)
+                stderr_len += len(take)
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.terminate()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    timer = threading.Timer(timeout_sec + 30, _on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    cid: str | None = resume_cid
+    last_result: dict | None = None
+    step_denied: list[dict] = []
+    seen_denied: set[tuple] = set()
+    steps_count = 0
+    last_step: dict | None = None
+
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ev = obj.get("event")
+            if ev == "init":
+                raw_cid = obj.get("conversation_id")
+                if isinstance(raw_cid, str) and VALID_CID.fullmatch(raw_cid):
+                    cid = raw_cid
+                    write_project_session(proj_dir, cid, tid)
+                running_state["conversation_id"] = cid
+                running_state["pid"] = proc.pid
+                _write_status(status_path, running_state)
+                append_stream(state_dir, {"event": "agy_init", "project": proj_dir.name, "id": tid, "conversation_id": cid})
+            elif ev == "step_update" and isinstance(obj.get("step_update"), dict):
+                su = obj["step_update"]
+                step = summarize_step_update(su)
+                if step:
+                    append_step_log(collab_dir, tid, step)
+                    steps_count += 1
+                    last_step = step
+                    running_state["conversation_id"] = cid
+                    running_state["steps_count"] = steps_count
+                    running_state["last_step"] = step
+                    _write_status(status_path, running_state)
+                    stream_ev = "agy_denied" if step["denied"] else "agy_step"
+                    append_stream(state_dir, {"event": stream_ev, "project": proj_dir.name, "id": tid, **step})
+                    if step["denied"]:
+                        key = (step.get("step_index"), step["tool_name"], step["target"], step["error"])
+                        if key not in seen_denied:
+                            seen_denied.add(key)
+                            step_denied.append({"action": step["tool_name"], "target": step["target"], "message": step["error"]})
+            elif ev == "result" and isinstance(obj.get("result"), dict):
+                last_result = obj["result"]
+    finally:
+        timer.cancel()
+        rc = proc.wait()
+        err_thread.join(timeout=2)
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+    if timed_out:
+        msg = f"執行逾時 (超過 {timeout_sec}s)。"
+        _finish_ticket(
+            proj_dir, collab_dir, tid, mode, "failed",
+            started_at=started_at, rc=rc, summary=msg, body=msg,
+            conversation_id=cid, steps_count=steps_count, last_step=last_step,
+            state_dir=state_dir,
+        )
+        return "failed"
+
+    denied = list(last_result.get("denied_actions") or []) if last_result else []
+    denied.extend(step_denied)
+    res_status = last_result.get("status") if last_result else None
+    response = str(last_result["response"]) if last_result and last_result.get("response") is not None else ""
+    usage = last_result.get("usage") if last_result and isinstance(last_result.get("usage"), dict) else None
+
+    if denied:
+        state = "denied"
+    elif rc == 0 and res_status == "SUCCESS":
+        state = "done"
+    else:
+        state = "failed"
+
+    changed = list_changed_files(proj_dir)
+    stderr_text = "".join(stderr_chunks).strip()
+    body = response or stderr_text or f"status={res_status}, rc={rc}"
+    summary = "" if state == "done" else f"status={res_status}, rc={rc}, denied={len(denied)}"
+    _finish_ticket(
+        proj_dir, collab_dir, tid, mode, state,
+        started_at=started_at, rc=rc, summary=summary,
+        body=body, changed=changed, denied=denied, usage=usage,
+        conversation_id=cid, steps_count=steps_count, last_step=last_step,
+        state_dir=state_dir,
+    )
+    return state
+
+
+def run_once(
+    project_name: str | None = None,
+    *,
+    root: Path | None = None,
+    state_dir: Path | None = None,
+    timeout: str = "15m",
+    model: str | None = None,
+    max_mode: str = "work",
+    max_per_hour: int = 20,
+    agy_bin: str | None = None,
+) -> int:
+    base = ROOT if root is None else root
+    sdir = STATE if state_dir is None else state_dir
+    if (sdir / "collab.paused").exists():
+        return 0
+
+    if project_name:
+        projects = [safe_project_dir(project_name, root=base)]
+    else:
+        _ensure_no_symlink(base)
+        if not base.is_dir():
+            return 0
+        projects = []
+        for entry in sorted(base.iterdir()):
+            if entry.name.startswith((".", "-")) or entry.is_symlink() or not entry.is_dir():
+                continue
+            if VALID_PROJECT.fullmatch(entry.name):
+                projects.append(entry)
+
+    count = 0
+    for proj in projects:
+        req_dir = proj / ".collab" / "requests"
+        if req_dir.is_symlink() or not req_dir.is_dir():
+            continue
+        for ticket_path in sorted(req_dir.iterdir()):
+            res = process_ticket(
+                proj, ticket_path,
+                timeout=timeout, model=model, max_mode=max_mode,
+                max_per_hour=max_per_hour, agy_bin=agy_bin, state_dir=sdir,
+            )
+            if res is not None:
+                count += 1
+    return count
+
+
+def _load_collab_ui():
+    mod_path = Path(__file__).resolve().parent / "collab_ui.py"
+    spec = importlib.util.spec_from_file_location("gbx_collab_ui", mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"無法載入 UI 模組: {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def daemon(
+    project_name: str | None = None,
+    *,
+    interval: float = 3.0,
+    root: Path | None = None,
+    state_dir: Path | None = None,
+    timeout: str = "15m",
+    model: str | None = None,
+    max_mode: str = "work",
+    max_per_hour: int = 20,
+    agy_bin: str | None = None,
+    ui_port: int = DEFAULT_UI_PORT,
+) -> int:
+    base = ROOT if root is None else root
+    sdir = STATE if state_dir is None else state_dir
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = sdir / "collab-daemon.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        raise RuntimeError("已有另一個 gbx collab daemon 正在執行中。")
+
+    httpd = None
+    if ui_port > 0:
+        try:
+            httpd, _ = _load_collab_ui().start_server(root=base, state_dir=sdir, port=ui_port)
+            print(f"gbx collab UI/SSE 已啟動於 http://127.0.0.1:{ui_port}/", flush=True)
+        except OSError as exc:
+            print(f"gbx collab 警告: 無法啟動本機 UI ({ui_port}): {exc}", file=sys.stderr, flush=True)
+
+    stop = False
+
+    def _on_sig(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    old_int = signal.signal(signal.SIGINT, _on_sig)
+    old_term = signal.signal(signal.SIGTERM, _on_sig)
+    print(f"gbx collab daemon 啟動（輪詢間隔 {interval:.1f}s，max_mode={max_mode}）。", flush=True)
+    try:
+        while not stop:
+            try:
+                run_once(
+                    project_name, root=base, state_dir=sdir, timeout=timeout,
+                    model=model, max_mode=max_mode, max_per_hour=max_per_hour, agy_bin=agy_bin,
+                )
+            except Exception as exc:
+                print(f"gbx collab 警告: {exc}", file=sys.stderr, flush=True)
+            deadline = time.monotonic() + max(0.5, interval)
+            while not stop and time.monotonic() < deadline:
+                time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
+    finally:
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    return 0
+
+
+def submit_ticket(
+    proj_dir: Path,
+    *,
+    to: str,
+    sender: str,
+    mode: str,
+    body: str,
+    ticket_id: str | None = None,
+    scope: str = "",
+    session: str = "",
+) -> tuple[str, Path]:
+    if not VALID_ACTOR.fullmatch(to) or not VALID_ACTOR.fullmatch(sender):
+        raise ValueError("無效的 from 或 to 名稱。")
+    if mode not in VALID_MODES:
+        raise ValueError(f"mode 必須是 {', '.join(VALID_MODES)}。")
+    if session not in VALID_SESSIONS:
+        raise ValueError("session 必須是 continue 或 new。")
+    if not body.strip():
+        raise ValueError("工單內容不可為空。")
+    if ticket_id is None:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", body.strip().splitlines()[0]).strip("-").lower()[:24] or "task"
+        ticket_id = f"{stamp}-{slug}"
+    if not VALID_ID.fullmatch(ticket_id):
+        raise ValueError(f"無效的工單 id: {ticket_id!r}")
+
+    collab_dir = ensure_collab_dirs(proj_dir)
+    ticket_path = collab_dir / "requests" / f"{ticket_id}.md"
+    if ticket_path.exists():
+        raise ValueError(f"工單已存在: {ticket_path}")
+    lines = ["---", f"id: {ticket_id}", f"from: {sender}", f"to: {to}", f"mode: {mode}"]
+    if session:
+        lines.append(f"session: {session}")
+    if scope.strip():
+        lines.append(f"scope: {scope.strip()}")
+    lines.extend(["---", "", body.strip(), ""])
+    content = "\n".join(lines)
+    if len(content.encode("utf-8")) > MAX_TICKET_BYTES:
+        raise ValueError(f"工單超過上限 {MAX_TICKET_BYTES} bytes。")
+    write_group_file(ticket_path, content)
+    append_event(proj_dir, {"event": "ticket_submitted", "id": ticket_id, "from": sender, "to": to, "mode": mode})
+    return ticket_id, ticket_path
+
+
+def project_status(proj_dir: Path) -> list[dict]:
+    collab_dir = proj_dir / ".collab"
+    req_dir = collab_dir / "requests"
+    status_dir = collab_dir / "status"
+    if not req_dir.is_dir():
+        return []
+    rows: list[dict] = []
+    for req in sorted(req_dir.iterdir()):
+        if req.name.startswith(".") or req.suffix != ".md" or req.is_symlink():
+            continue
+        tid = req.stem
+        st_file = status_dir / f"{tid}.json"
+        info: dict = {"id": tid, "state": "pending", "mode": "-", "to": "-"}
+        try:
+            parsed = parse_ticket(req)
+            info["mode"] = parsed["mode"]
+            info["to"] = parsed["to"]
+            info["from"] = parsed["from"]
+        except (OSError, ValueError) as exc:
+            info["parse_error"] = str(exc)
+        if st_file.is_file() and not st_file.is_symlink():
+            try:
+                st = json.loads(st_file.read_text(encoding="utf-8"))
+                if isinstance(st, dict):
+                    info.update(st)
+            except (OSError, json.JSONDecodeError):
+                info["state"] = "corrupt"
+        rows.append(info)
+    return rows
+
+
+def find_latest_cid(proj_dir: Path) -> str | None:
+    sess = read_project_session(proj_dir)
+    if sess and sess.get("conversation_id"):
+        return str(sess["conversation_id"])
+    st_dir = proj_dir / ".collab" / "status"
+    if not st_dir.is_dir():
+        return None
+    files = sorted((f for f in st_dir.iterdir() if f.suffix == ".json" and not f.is_symlink()),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    for f in files:
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        cid = data.get("conversation_id") if isinstance(data, dict) else None
+        if isinstance(cid, str) and VALID_CID.fullmatch(cid):
+            return cid
+    return None
+
+
+def _format_stream_line(raw: str, project_filter: str | None = None) -> str | None:
+    try:
+        ev = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(ev, dict):
+        return None
+    proj = ev.get("project") or "-"
+    if project_filter and proj != project_filter:
+        return None
+    ts = str(ev.get("ts", ""))[11:19] or "--:--:--"
+    kind = ev.get("event", "")
+    tid = ev.get("id", "-")
+    if kind == "ticket_claimed":
+        return f"[{ts}] 📥 {proj}/{tid} 領單 (mode={ev.get('mode')}, from={ev.get('from')})"
+    if kind == "agy_init":
+        return f"[{ts}] 🔗 {proj}/{tid} cid={ev.get('conversation_id') or '-'}"
+    if kind in ("agy_step", "agy_denied"):
+        icon = "⚠️" if kind == "agy_denied" else "⚙️"
+        dur = f" ({ev['duration_seconds']:.1f}s)" if isinstance(ev.get("duration_seconds"), (int, float)) else ""
+        target = f" {ev['target']}" if ev.get("target") else ""
+        return f"[{ts}] {icon} {proj}/{tid} #{ev.get('step_index')} {ev.get('tool_name')}{target}{dur}"
+    if kind == "ticket_done":
+        icon = "✅" if ev.get("state") == "done" else "❌"
+        return f"[{ts}] {icon} {proj}/{tid} state={ev.get('state')} rc={ev.get('rc')} steps={ev.get('steps_count', 0)}"
+    if kind == "ticket_rejected":
+        return f"[{ts}] ⛔ {proj}/{tid} rejected: {ev.get('reason')}"
+    if kind == "daemon_state":
+        return f"[{ts}] ⏸️ daemon paused={ev.get('paused')}"
+    return None
+
+
+def watch_stream(project_name: str | None = None, *, state_dir: Path | None = None) -> int:
+    sdir = STATE if state_dir is None else state_dir
+    stream_path = sdir / "collab-stream.jsonl"
+    print(f"監看即時協作串流 ({project_name or '全部專案'})，Ctrl+C 結束。", flush=True)
+    pos = 0
+    ino = None
+    if stream_path.is_file():
+        lines = stream_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines[-20:]:
+            msg = _format_stream_line(line, project_name)
+            if msg:
+                print(msg, flush=True)
+        st = stream_path.stat()
+        pos = st.st_size
+        ino = st.st_ino
+    try:
+        while True:
+            if stream_path.is_file():
+                st = stream_path.stat()
+                if ino != st.st_ino or st.st_size < pos:
+                    pos = 0
+                    ino = st.st_ino
+                if st.st_size > pos:
+                    with stream_path.open("r", encoding="utf-8", errors="replace") as fh:
+                        fh.seek(pos)
+                        for line in fh:
+                            msg = _format_stream_line(line.strip(), project_name)
+                            if msg:
+                                print(msg, flush=True)
+                        pos = fh.tell()
+            time.sleep(0.3)
+    except KeyboardInterrupt:
+        return 0
+
+
+def render_service_unit(gbx_path: Path | None = None) -> str:
+    exe = gbx_path or (Path.home() / ".local/bin/gbx")
+    home = Path.home()
+    return (
+        "[Unit]\n"
+        "Description=GBX Collab Watcher (Gemini Web <-> Antigravity)\n"
+        "After=default.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={exe} collab daemon\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        f"Environment=PATH={home}/.local/bin:/usr/local/bin:/usr/bin:/bin\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: Path | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="gbx collab", description="Gemini 與 Antigravity 協作橋接工具")
+    sub = parser.add_subparsers(dest="sub", required=True)
+
+    sub.add_parser("init", help="初始化專案的 .collab 目錄").add_argument("project")
+
+    p_sub = sub.add_parser("submit", help="建立協作工單")
+    p_sub.add_argument("project")
+    p_sub.add_argument("prompt", nargs="?")
+    p_sub.add_argument("--to", default="gemini", help="接收方 (gemini 或 agy，預設 gemini)")
+    p_sub.add_argument("--from", dest="sender", default="agy", help="發送方 (預設 agy)")
+    p_sub.add_argument("--mode", choices=VALID_MODES, default="work")
+    p_sub.add_argument("--session", choices=("continue", "new"), default="")
+    p_sub.add_argument("--id", dest="ticket_id")
+    p_sub.add_argument("--scope", default="")
+    p_sub.add_argument("--copy", action="store_true", help="複製貼給 Gemini 的提示詞到剪貼簿")
+
+    p_st = sub.add_parser("status", help="查看專案工單狀態")
+    p_st.add_argument("project")
+    p_st.add_argument("--json", action="store_true", dest="as_json")
+
+    for name, help_text in (("run-once", "掃描並處理一次待辦工單"), ("daemon", "持續監看並處理 to: agy 工單")):
+        p_run = sub.add_parser(name, help=help_text)
+        p_run.add_argument("project", nargs="?")
+        p_run.add_argument("--timeout", default="15m")
+        p_run.add_argument("--model")
+        p_run.add_argument("--max-mode", choices=VALID_MODES, default="work")
+        p_run.add_argument("--max-per-hour", type=int, default=20)
+        if name == "daemon":
+            p_run.add_argument("--interval", type=float, default=3.0)
+            p_run.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT, help="本機監控 HTTP+SSE 連接埠 (0 停用)")
+
+    p_ar = sub.add_parser("allow-read", help="加入主機端唯讀參考目錄（agy 可跨目錄唯讀）")
+    p_ar.add_argument("paths", nargs="+")
+    p_ar.add_argument("--project", help="只套用到指定專案")
+
+    p_rr = sub.add_parser("revoke-read", help="移除唯讀參考目錄")
+    p_rr.add_argument("paths", nargs="+")
+    p_rr.add_argument("--project", help="從指定專案移除")
+
+    p_ac = sub.add_parser("allow-cmd", help="加入 work 模式額外允許的指令前綴")
+    p_ac.add_argument("cmds", nargs="+")
+
+    sub.add_parser("config", help="顯示主機端唯讀目錄與指令設定")
+
+    p_rs = sub.add_parser("reset-session", help="重設專案續聊對話 ID")
+    p_rs.add_argument("project")
+
+    p_at = sub.add_parser("attach", help="接手專案最近一次 agy 對話")
+    p_at.add_argument("project")
+    p_at.add_argument("--print-only", action="store_true", help="只印出 agy -r 指令")
+
+    p_wa = sub.add_parser("watch", help="即時監看 agy 工具呼叫串流")
+    p_wa.add_argument("project", nargs="?")
+
+    sub.add_parser("pause", help="暫停自動接單（kill switch）")
+    sub.add_parser("resume", help="恢復自動接單")
+
+    p_svc = sub.add_parser("service", help="輸出 systemd --user 服務設定")
+    p_svc.add_argument("--write", type=Path, help="寫入指定 unit 檔案路徑")
+
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    if raw_args and raw_args[0] == "submit":
+        args = p_sub.parse_intermixed_args(raw_args[1:])
+        args.sub = "submit"
+    else:
+        args = parser.parse_args(raw_args)
+    base = ROOT if root is None else root
+    sdir = STATE if state_dir is None else state_dir
+
+    if args.sub == "init":
+        proj = safe_project_dir(args.project, root=base)
+        cdir = ensure_collab_dirs(proj)
+        print(f"已初始化 {cdir}")
+        return 0
+
+    if args.sub == "submit":
+        proj = safe_project_dir(args.project, root=base)
+        body = args.prompt if args.prompt is not None else sys.stdin.read()
+        tid, tpath = submit_ticket(
+            proj, to=args.to, sender=args.sender, mode=args.mode,
+            body=body, ticket_id=args.ticket_id, scope=args.scope, session=args.session,
+        )
+        print(f"已建立工單 {tid}: {tpath}")
+        if args.to == "gemini":
+            prompt_hint = (
+                f"請透過 Gembridge 讀取 /workspace/{args.project}/.collab/requests/{tid}.md 與 "
+                f"/workspace/{args.project}/.collab/HANDOFF.md，完成後把結果寫回 "
+                f"/workspace/{args.project}/.collab/responses/{tid}.md 並更新 HANDOFF.md。"
+            )
+            if args.copy:
+                subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-in"],
+                    input=prompt_hint, text=True, check=True,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                print("已複製給 Gemini 的提示詞到剪貼簿。")
+            else:
+                print(prompt_hint)
+        return 0
+
+    if args.sub == "status":
+        proj = safe_project_dir(args.project, root=base)
+        rows = project_status(proj)
+        if args.as_json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        elif not rows:
+            print("目前沒有工單。")
+        else:
+            for r in rows:
+                print(f"{r['id']}\t{r['state']}\tto={r.get('to', '-')}\tmode={r.get('mode', '-')}")
+        return 0
+
+    if args.sub == "run-once":
+        processed = run_once(
+            args.project, root=base, state_dir=sdir, timeout=args.timeout,
+            model=args.model, max_mode=args.max_mode, max_per_hour=args.max_per_hour,
+        )
+        print(f"本次處理工單數: {processed}")
+        return 0
+
+    if args.sub == "daemon":
+        return daemon(
+            args.project, interval=args.interval, root=base, state_dir=sdir,
+            timeout=args.timeout, model=args.model, max_mode=args.max_mode,
+            max_per_hour=args.max_per_hour, ui_port=args.ui_port,
+        )
+
+    if args.sub == "allow-read":
+        cfg = load_config(sdir)
+        if args.project:
+            safe_project_dir(args.project, root=base)
+            target_list = cfg["project_read_dirs"].setdefault(args.project, [])
+        else:
+            target_list = cfg["read_dirs"]
+        for raw in args.paths:
+            valid = str(validate_allow_read_path(raw))
+            if valid not in target_list:
+                target_list.append(valid)
+        save_config(cfg, sdir)
+        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.sub == "revoke-read":
+        cfg = load_config(sdir)
+        targets = {raw for raw in args.paths}
+        for raw in args.paths:
+            try:
+                targets.add(str(Path(raw).expanduser().resolve()))
+            except OSError:
+                pass
+        if args.project:
+            lst = cfg["project_read_dirs"].get(args.project, [])
+            cfg["project_read_dirs"][args.project] = [x for x in lst if x not in targets]
+            if not cfg["project_read_dirs"][args.project]:
+                cfg["project_read_dirs"].pop(args.project, None)
+        else:
+            cfg["read_dirs"] = [x for x in cfg["read_dirs"] if x not in targets]
+        save_config(cfg, sdir)
+        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.sub == "allow-cmd":
+        cfg = load_config(sdir)
+        for raw in args.cmds:
+            c = raw.strip()
+            if not VALID_CMD.fullmatch(c) or any(c == d or c.startswith(d + " ") for d in DENY_CMDS):
+                raise ValueError(f"不允許的指令前綴: {raw!r}")
+            if c not in cfg["extra_cmds"]:
+                cfg["extra_cmds"].append(c)
+        save_config(cfg, sdir)
+        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.sub == "config":
+        print(json.dumps(load_config(sdir), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.sub == "reset-session":
+        proj = safe_project_dir(args.project, root=base)
+        clear_project_session(proj)
+        print(f"已清除 {args.project} 的續聊對話紀錄。")
+        return 0
+
+    if args.sub == "attach":
+        proj = safe_project_dir(args.project, root=base)
+        cid = find_latest_cid(proj)
+        if not cid:
+            raise ValueError("此專案尚無可接手的 agy 對話紀錄。")
+        if args.print_only:
+            print(f"cd {proj} && agy -r {cid}")
+            return 0
+        os.chdir(proj)
+        os.execvp("agy", ["agy", "-r", cid])
+
+    if args.sub == "watch":
+        if args.project:
+            safe_project_dir(args.project, root=base)
+        return watch_stream(args.project, state_dir=sdir)
+
+    if args.sub == "pause":
+        sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (sdir / "collab.paused").write_text(_now_iso() + "\n", encoding="utf-8")
+        append_stream(sdir, {"event": "daemon_state", "paused": True})
+        print("已暫停 gbx collab 自動接單。")
+        return 0
+
+    if args.sub == "resume":
+        (sdir / "collab.paused").unlink(missing_ok=True)
+        append_stream(sdir, {"event": "daemon_state", "paused": False})
+        print("已恢復 gbx collab 自動接單。")
+        return 0
+
+    if args.sub == "service":
+        unit = render_service_unit()
+        if args.write:
+            args.write.parent.mkdir(parents=True, exist_ok=True)
+            args.write.write_text(unit, encoding="utf-8")
+            print(f"已寫入服務檔: {args.write}")
+        else:
+            print(unit, end="")
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(cli())
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        sys.exit("GBX collab: " + str(exc).splitlines()[0])
+    except KeyboardInterrupt:
+        sys.exit(130)

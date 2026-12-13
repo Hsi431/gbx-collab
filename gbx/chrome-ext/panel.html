@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GBX Collab — AGY 監控</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span id="connDot" class="dot dot-off" title="連線狀態"></span>
+        <span class="brand-title">AGY 協作面板</span>
+      </div>
+      <div class="topbar-controls">
+        <select id="projectSelect" class="select" aria-label="選擇專案"></select>
+        <button id="pauseBtn" class="btn btn-sm" type="button">暫停</button>
+      </div>
+    </header>
+
+    <section id="offlineBanner" class="banner banner-warn hidden">
+      <div class="banner-text">本機 `gbx-collab` 尚未連線（127.0.0.1:18789）</div>
+      <button id="copyRestartBtn" class="btn btn-xs" type="button">複製重啟指令</button>
+    </section>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <section class="card" id="activeCard">
+      <div class="card-head">
+        <div class="card-title-row">
+          <span id="activePill" class="pill pill-idle">idle</span>
+          <span id="activeTicketId" class="mono ticket-id">尚無進行中工單</span>
+        </div>
+        <div class="telemetry mono">
+          <span id="activeMode" class="badge">-</span>
+          <span id="activeTimer">00:00</span>
+          <span id="activeTokens">-</span>
+        </div>
+      </div>
+
+      <div class="cid-row mono">
+        <span class="muted">對話</span>
+        <span id="sessionCid" class="cid-val">尚未建立</span>
+      </div>
+
+      <div class="btn-row">
+        <button id="copyAttachBtn" class="btn btn-primary btn-sm" type="button" disabled>複製接手 (agy -r)</button>
+        <button id="resetSessionBtn" class="btn btn-sm" type="button" disabled>重開新對話</button>
+      </div>
+
+      <div class="subhead">即時工具步驟</div>
+      <div id="stepFeed" class="step-feed">
+        <div class="empty-hint">等待 Gemini 寫入工單或選擇下方歷史工單…</div>
+      </div>
+    </section>
+
+    <details class="card composer" id="composerBox">
+      <summary class="composer-summary">快速派單 / 交接</summary>
+      <div class="composer-body">
+        <div class="form-grid">
+          <label class="field">
+            <span>對象</span>
+            <select id="compTo" class="select">
+              <option value="agy">agy（自動）</option>
+              <option value="gemini">gemini（提示）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>模式</span>
+            <select id="compMode" class="select">
+              <option value="work">work</option>
+              <option value="review">review</option>
+              <option value="ask">ask</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>對話</span>
+            <select id="compSession" class="select">
+              <option value="continue">沿用</option>
+              <option value="new">新對話</option>
+            </select>
+          </label>
+        </div>
+        <textarea id="compBody" class="textarea" rows="3" placeholder="輸入任務內容…"></textarea>
+        <div class="composer-foot">
+          <button id="compSubmitBtn" class="btn btn-primary btn-sm" type="button">送出工單</button>
+        </div>
+      </div>
+    </details>
+
+    <section class="card" id="historyCard">
+      <div class="subhead">工單紀錄</div>
+      <div id="ticketList" class="ticket-list">
+        <div class="empty-hint">尚無工單紀錄</div>
+      </div>
+
+      <div id="detailPane" class="detail-pane hidden">
+        <div class="detail-head">
+          <div class="tabs">
+            <button class="tab active" data-tab="response" type="button">回覆</button>
+            <button class="tab" data-tab="request" type="button">工單</button>
+            <button class="tab" data-tab="steps" type="button">步驟</button>
+          </div>
+          <button id="copyRespBtn" class="btn btn-xs" type="button">複製回覆</button>
+        </div>
+        <div id="changedBadges" class="badges-row"></div>
+        <pre id="detailContent" class="detail-pre mono"></pre>
+      </div>
+    </section>
+
+    <footer class="card readonly-strip">
+      <div class="readonly-head">
+        <span class="subhead-inline">唯讀參考目錄</span>
+        <button id="copyAllowReadBtn" class="btn btn-xs" type="button">複製 allow-read 範例</button>
+      </div>
+      <div id="readDirsList" class="readonly-list mono">尚未設定</div>
+    </footer>
+  </div>
+  <script src="panel.js"></script>
+</body>
+</html>

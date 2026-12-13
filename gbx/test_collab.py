@@ -1,0 +1,366 @@
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import collab
+import collab_ui
+
+
+FAKE_AGY_SCRIPT = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+record = {
+    "argv": sys.argv[1:],
+    "cwd": os.getcwd(),
+    "has_tmux": "TMUX" in os.environ or "TMUX_PANE" in os.environ,
+}
+rec_path = os.environ.get("FAKE_AGY_RECORD")
+if rec_path:
+    Path(rec_path).write_text(json.dumps(record), encoding="utf-8")
+
+scenario = os.environ.get("FAKE_AGY_SCENARIO", "success")
+if scenario == "success":
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "已完成檢查與修改", "denied_actions": [], "usage": {"total_tokens": 42}}}))
+    sys.exit(0)
+elif scenario == "streaming":
+    cid = os.environ.get("FAKE_CID", "conv-1234-abcd")
+    print(json.dumps({"event": "init", "conversation_id": cid}), flush=True)
+    print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "done", "step_type": "tool", "tool_name": "read_file", "duration_seconds": 0.4, "tool_info": {"name": "read_file", "parameters": {"Path": "src/main.ts"}}}}), flush=True)
+    print(json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "done", "step_type": "tool", "tool_name": "run_command", "duration_seconds": 1.1, "tool_info": {"name": "run_command", "parameters": {"CommandLine": "npm test"}}}}), flush=True)
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "串流完成", "denied_actions": [], "usage": {"total_tokens": 99}}}), flush=True)
+    sys.exit(0)
+elif scenario == "denied_result":
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "blocked", "denied_actions": [{"action": "run_command", "target": "git push"}]}}))
+    sys.exit(0)
+elif scenario == "denied_step":
+    print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "tool_info": {"name": "run_command", "parameters": {"CommandLine": "sudo id"}, "error": {"message": "Permission denied for command(sudo)"}}}}))
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "step blocked", "denied_actions": []}}))
+    sys.exit(0)
+elif scenario == "fail_exit":
+    print("boom", file=sys.stderr)
+    sys.exit(2)
+"""
+
+
+class TestCollab(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.root = self.base / "workspace"
+        self.state = self.base / "state"
+        self.root.mkdir(mode=0o770)
+        self.state.mkdir(mode=0o700)
+        self.proj = self.root / "demo"
+        self.proj.mkdir(mode=0o770)
+
+        self.fake_agy = self.base / "fake_agy.py"
+        self.fake_agy.write_text(FAKE_AGY_SCRIPT, encoding="utf-8")
+        self.fake_agy.chmod(0o755)
+        self.record_file = self.base / "agy_record.json"
+
+    def _write_ticket(self, filename: str, content: str) -> Path:
+        cdir = collab.ensure_collab_dirs(self.proj)
+        p = cdir / "requests" / filename
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_parse_ticket_validation(self):
+        p = self._write_ticket("t-1.md", "---\nid: t-1\nfrom: gemini\nto: agy\nmode: review\nscope: src/\n---\n檢查測試\n")
+        parsed = collab.parse_ticket(p)
+        self.assertEqual(parsed["id"], "t-1")
+        self.assertEqual(parsed["mode"], "review")
+        self.assertEqual(parsed["scope"], "src/")
+
+        for bad_name, content in [
+            ("no-fm.md", "plain text"),
+            ("bad-mode.md", "---\nfrom: gemini\nto: agy\nmode: root\n---\nhi"),
+            ("mismatch.md", "---\nid: other\nfrom: gemini\nto: agy\nmode: ask\n---\nhi"),
+            ("empty-body.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\n   \n"),
+            ("missing-from.md", "---\nto: agy\nmode: ask\n---\nhi"),
+        ]:
+            bp = self._write_ticket(bad_name, content)
+            with self.assertRaises(ValueError, msg=bad_name):
+                collab.parse_ticket(bp)
+
+        big = self._write_ticket("too-big.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\n" + ("a" * 40000))
+        with self.assertRaises(ValueError):
+            collab.parse_ticket(big)
+
+    def test_symlink_and_project_name_rejection(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        (self.root / "symproj").symlink_to(outside)
+        for bad in ("../etc", "-flag", ".hidden", "a/b", "symproj", "nonexistent"):
+            with self.assertRaises(ValueError, msg=bad):
+                collab.safe_project_dir(bad, root=self.root)
+
+        collab.ensure_collab_dirs(self.proj)
+        sym_req = self.proj / ".collab" / "requests" / "sym-1.md"
+        target_md = outside / "evil.md"
+        target_md.write_text("---\nfrom: gemini\nto: agy\nmode: ask\n---\nhi\n", encoding="utf-8")
+        sym_req.symlink_to(target_md)
+        res = collab.process_ticket(self.proj, sym_req, agy_bin=str(self.fake_agy), state_dir=self.state)
+        self.assertEqual(res, "rejected")
+
+        # Symlinked .collab or requests directory must fail cleanly
+        sproj = self.root / "symcollab"
+        sproj.mkdir()
+        (sproj / ".collab").symlink_to(outside)
+        with self.assertRaises(ValueError):
+            collab.ensure_collab_dirs(sproj)
+
+        sproj2 = self.root / "symreq"
+        sproj2.mkdir()
+        (sproj2 / ".collab").mkdir()
+        (sproj2 / ".collab" / "requests").symlink_to(outside)
+        with self.assertRaises(ValueError):
+            collab.ensure_collab_dirs(sproj2)
+
+    def test_build_agy_settings_security(self):
+        for mode in ("ask", "review"):
+            cfg = json.loads(collab.build_agy_settings(self.proj, mode))
+            allow = cfg["permissions"]["allow"]
+            deny = cfg["permissions"]["deny"]
+            self.assertFalse(any(r.startswith("write_file(") for r in allow), mode)
+            for forbidden in ("command(bash)", "command(sh)", "command(python3)"):
+                self.assertNotIn(forbidden, allow)
+            self.assertIn(f"read_file({self.proj}/)", allow)
+            for d in ("command(git push)", "command(sudo)", "command(rm -rf)", "command(docker)"):
+                self.assertIn(d, deny)
+
+        cfg_w = json.loads(collab.build_agy_settings(self.proj, "work"))
+        allow_w = cfg_w["permissions"]["allow"]
+        deny_w = cfg_w["permissions"]["deny"]
+        write_rules = [r for r in allow_w if r.startswith("write_file(")]
+        self.assertTrue(write_rules)
+        for wr in write_rules:
+            self.assertIn(str(self.proj.resolve()), wr)
+        for d in ("command(git push)", "command(sudo)", "command(rm -rf)", "command(docker)"):
+            self.assertIn(d, deny_w)
+
+    def test_run_once_end_to_end_and_guardrails(self):
+        self._write_ticket(".hidden.md", "ignored")
+        self._write_ticket("note.txt", "ignored")
+        self._write_ticket("t-work.md", "---\nid: t-work\nfrom: gemini\nto: agy\nmode: work\n---\n修復 bug\n")
+        self._write_ticket("t-loop.md", "---\nid: t-loop\nfrom: agy\nto: agy\nmode: work\n---\nloop\n")
+        self._write_ticket("t-gemini.md", "---\nid: t-gemini\nfrom: agy\nto: gemini\nmode: work\n---\nfor gemini\n")
+
+        with patch.dict(os.environ, {
+            "TMUX": "/tmp/tmux-fake,1,0",
+            "TMUX_PANE": "%1",
+            "FAKE_AGY_RECORD": str(self.record_file),
+            "FAKE_AGY_SCENARIO": "success",
+        }):
+            n = collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+        self.assertEqual(n, 1)
+
+        rec = json.loads(self.record_file.read_text(encoding="utf-8"))
+        self.assertIn("--sandbox", rec["argv"])
+        self.assertIn("--disable-slash-commands", rec["argv"])
+        self.assertIn("--output-format", rec["argv"])
+        self.assertIn("stream-json", rec["argv"])
+        self.assertFalse(rec["has_tmux"])
+        self.assertEqual(Path(rec["cwd"]).resolve(), self.proj.resolve())
+
+        st_path = self.proj / ".collab" / "status" / "t-work.json"
+        resp_path = self.proj / ".collab" / "responses" / "t-work.md"
+        events_path = self.proj / ".collab" / "events.jsonl"
+        st_data = json.loads(st_path.read_text(encoding="utf-8"))
+        self.assertEqual(st_data["state"], "done")
+        self.assertIn("已完成檢查與修改", resp_path.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(st_path.stat().st_mode), 0o660)
+        self.assertEqual(stat.S_IMODE(resp_path.stat().st_mode), 0o660)
+        self.assertEqual(stat.S_IMODE(events_path.stat().st_mode), 0o660)
+
+        # Loop guard: t-loop and t-gemini were never claimed
+        self.assertFalse((self.proj / ".collab" / "status" / "t-loop.json").exists())
+        self.assertFalse((self.proj / ".collab" / "status" / "t-gemini.json").exists())
+
+        # Already claimed ticket is not executed a second time
+        self.assertEqual(collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy)), 0)
+
+    def test_denied_failed_max_mode_rate_limit_and_pause(self):
+        self._write_ticket("t-deny-1.md", "---\nfrom: gemini\nto: agy\nmode: work\n---\ntry push\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "denied_result"}):
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+        self.assertEqual(json.loads((self.proj / ".collab/status/t-deny-1.json").read_text())["state"], "denied")
+
+        self._write_ticket("t-deny-2.md", "---\nfrom: gemini\nto: agy\nmode: work\n---\ntry sudo\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "denied_step"}):
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+        self.assertEqual(json.loads((self.proj / ".collab/status/t-deny-2.json").read_text())["state"], "denied")
+
+        self._write_ticket("t-fail.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nfail\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "fail_exit"}):
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+        self.assertEqual(json.loads((self.proj / ".collab/status/t-fail.json").read_text())["state"], "failed")
+
+        # max_mode ceiling
+        self._write_ticket("t-over.md", "---\nfrom: gemini\nto: agy\nmode: work\n---\nedit\n")
+        collab.run_once("demo", root=self.root, state_dir=self.state, max_mode="review", agy_bin=str(self.fake_agy))
+        self.assertEqual(json.loads((self.proj / ".collab/status/t-over.json").read_text())["state"], "rejected")
+        self.assertIn("超過允許上限", (self.proj / ".collab/responses/t-over.md").read_text(encoding="utf-8"))
+
+        # rate limit
+        self._write_ticket("t-rate-1.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nq1\n")
+        self._write_ticket("t-rate-2.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nq2\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "success"}):
+            collab.run_once("demo", root=self.root, state_dir=self.state, max_per_hour=4, agy_bin=str(self.fake_agy))
+        self.assertEqual(json.loads((self.proj / ".collab/status/t-rate-1.json").read_text())["state"], "done")
+        self.assertEqual(json.loads((self.proj / ".collab/status/t-rate-2.json").read_text())["state"], "rejected")
+
+        # pause / resume
+        collab.cli(["pause"], root=self.root, state_dir=self.state)
+        self._write_ticket("t-paused.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nq3\n")
+        self.assertEqual(collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy)), 0)
+        self.assertFalse((self.proj / ".collab/status/t-paused.json").exists())
+        collab.cli(["resume"], root=self.root, state_dir=self.state)
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "success"}):
+            self.assertEqual(collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy)), 1)
+
+    def test_cli_smoke(self):
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            self.assertEqual(collab.cli(["init", "demo"], root=self.root, state_dir=self.state), 0)
+            self.assertIn(".collab", out.getvalue())
+
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            rc = collab.cli(
+                ["submit", "demo", "--to", "gemini", "--mode", "review", "--id", "job-1", "請審查 main.py"],
+                root=self.root, state_dir=self.state,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("/workspace/demo/.collab/requests/job-1.md", out.getvalue())
+
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            self.assertEqual(collab.cli(["status", "demo"], root=self.root, state_dir=self.state), 0)
+            self.assertIn("job-1\tpending\tto=gemini\tmode=review", out.getvalue())
+
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            self.assertEqual(collab.cli(["service"], root=self.root, state_dir=self.state), 0)
+            self.assertIn("ExecStart=", out.getvalue())
+            self.assertIn("gbx collab daemon", out.getvalue())
+
+    def test_allow_read_and_config(self):
+        ref_dir = self.base / "ref-game"
+        ref_dir.mkdir()
+        with patch("sys.stdout", new_callable=StringIO):
+            rc = collab.cli(["allow-read", str(ref_dir)], root=self.root, state_dir=self.state)
+        self.assertEqual(rc, 0)
+
+        cfg = collab.load_config(self.state)
+        self.assertIn(str(ref_dir.resolve()), cfg["read_dirs"])
+        read_dirs = collab.effective_read_dirs("demo", cfg)
+        settings = json.loads(collab.build_agy_settings(self.proj, "review", read_dirs=read_dirs))
+        self.assertIn(f"read_file({ref_dir.resolve()}/)", settings["permissions"]["allow"])
+        prompt = collab.build_worker_prompt({"id": "x", "from": "gemini", "mode": "ask", "body": "hi"}, self.proj, read_dirs=read_dirs)
+        self.assertIn(str(ref_dir.resolve()), prompt)
+
+        for bad in (Path.home(), Path.home() / ".ssh", Path("/etc")):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                collab.validate_allow_read_path(str(bad))
+
+        with patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(collab.cli(["revoke-read", str(ref_dir)], root=self.root, state_dir=self.state), 0)
+        self.assertEqual(collab.load_config(self.state)["read_dirs"], [])
+
+    def test_streaming_and_sticky_session(self):
+        self._write_ticket("s-1.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\n第一輪\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "streaming", "FAKE_AGY_RECORD": str(self.record_file), "FAKE_CID": "cid-alpha-01"}):
+            self.assertEqual(collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy)), 1)
+
+        sess = collab.read_project_session(self.proj)
+        self.assertEqual(sess["conversation_id"], "cid-alpha-01")
+        st = json.loads((self.proj / ".collab/status/s-1.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["conversation_id"], "cid-alpha-01")
+        self.assertEqual(st["steps_count"], 2)
+        log_lines = (self.proj / ".collab/logs/s-1.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(log_lines), 2)
+        stream_text = (self.state / "collab-stream.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"event":"agy_init"', stream_text)
+        self.assertIn('"event":"agy_step"', stream_text)
+
+        # Second ticket continues the sticky session
+        self._write_ticket("s-2.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\n第二輪\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "streaming", "FAKE_AGY_RECORD": str(self.record_file), "FAKE_CID": "cid-alpha-01"}):
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+        rec2 = json.loads(self.record_file.read_text(encoding="utf-8"))
+        self.assertIn("--resume", rec2["argv"])
+        self.assertIn("cid-alpha-01", rec2["argv"])
+
+        # session: new omits --resume
+        self._write_ticket("s-3.md", "---\nfrom: gemini\nto: agy\nmode: ask\nsession: new\n---\n新開對話\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "streaming", "FAKE_AGY_RECORD": str(self.record_file), "FAKE_CID": "cid-beta-02"}):
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+        rec3 = json.loads(self.record_file.read_text(encoding="utf-8"))
+        self.assertNotIn("--resume", rec3["argv"])
+
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            self.assertEqual(collab.cli(["attach", "demo", "--print-only"], root=self.root, state_dir=self.state), 0)
+            self.assertIn("agy -r cid-beta-02", out.getvalue())
+
+        with patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(collab.cli(["reset-session", "demo"], root=self.root, state_dir=self.state), 0)
+        self.assertIsNone(collab.read_project_session(self.proj))
+
+    def test_collab_ui_server_and_cors(self):
+        self._write_ticket("ui-1.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nUI 測試\n")
+        with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "streaming", "FAKE_CID": "cid-ui-99"}):
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+
+        httpd, _ = collab_ui.start_server(root=self.root, state_dir=self.state, port=0)
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        port = httpd.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+
+        # Untrusted Origin must return 403
+        evil_req = urllib.request.Request(f"{base_url}/api/state", headers={"Origin": "https://evil.example"})
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(evil_req)
+        self.assertEqual(ctx.exception.code, 403)
+
+        # Chrome Extension Origin succeeds and echoes exact Origin
+        ext_origin = "chrome-extension://testext"
+        ext_req = urllib.request.Request(f"{base_url}/api/state", headers={"Origin": ext_origin})
+        with urllib.request.urlopen(ext_req) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), ext_origin)
+            state_payload = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(state_payload["projects"][0]["name"], "demo")
+
+        with urllib.request.urlopen(f"{base_url}/api/ticket?project=demo&id=ui-1") as resp:
+            t_payload = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(t_payload["id"], "ui-1")
+        self.assertEqual(len(t_payload["steps"]), 2)
+        self.assertIn("串流完成", t_payload["response"])
+
+        for ep, expected in (("/api/pause", True), ("/api/resume", False)):
+            req = urllib.request.Request(f"{base_url}{ep}", data=b"{}", method="POST")
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(json.loads(resp.read().decode("utf-8"))["paused"], expected)
+
+        sub_body = json.dumps({"project": "demo", "to": "gemini", "mode": "review", "body": "請看結果"}).encode("utf-8")
+        sub_req = urllib.request.Request(
+            f"{base_url}/api/submit",
+            data=sub_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(sub_req) as resp:
+            sub_res = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(sub_res["ok"])
+        self.assertIn("/workspace/demo/.collab/requests/", sub_res["gemini_prompt"])
+
+
+if __name__ == "__main__":
+    unittest.main()
