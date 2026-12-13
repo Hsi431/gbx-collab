@@ -374,10 +374,26 @@ def write_project_session(proj_dir: Path, cid: str, ticket_id: str, *, model: st
     write_group_file(sess, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
-def parse_agy_models(text: str) -> tuple[list[str], str]:
+def read_agy_settings_model() -> str:
+    """讀取本機 ~/.gemini/antigravity-cli/settings.json 的預設模型設定值。"""
+    settings = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+    if settings.is_symlink() or not settings.is_file():
+        return ""
+    try:
+        data = json.loads(settings.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    val = data.get("model")
+    return val.strip() if isinstance(val, str) else ""
+
+
+def parse_agy_models(text: str, *, settings_model_label: str = "") -> tuple[list[str], str]:
     models: list[str] = []
     seen: set[str] = set()
     default_model = ""
+    target_label = settings_model_label.strip().lower()
     for line in (text or "").splitlines():
         s = line.strip()
         if not s or re.match(r"^(?:[IWEF]\d{4}\s|ERROR:|Usage|Available|Flags:)", s):
@@ -389,24 +405,43 @@ def parse_agy_models(text: str) -> tuple[list[str], str]:
         if mid not in seen:
             seen.add(mid)
             models.append(mid)
-        if not default_model and (s.startswith("*") or re.search(r"(?:\(default\)|\bdefault\b)", s, flags=re.IGNORECASE)):
-            default_model = mid
+        if not default_model:
+            rest = s[m.end():].strip()
+            if s.startswith("*") or re.search(r"(?:\(default\)|\bdefault\b)", s, flags=re.IGNORECASE):
+                default_model = mid
+            elif target_label and (rest.lower() == target_label or mid.lower() == target_label):
+                default_model = mid
     return models, default_model
 
 
-def discover_agy_models(*, agy_bin: str | None = None, state_dir: Path | None = None, timeout_sec: float = 8.0) -> dict:
+def discover_agy_models(*, agy_bin: str | None = None, state_dir: Path | None = None, timeout_sec: float = 15.0) -> dict:
     exe = agy_bin or "agy"
     bwrap_active = probe_bwrap()
     env = _build_agy_env(bwrap_active=bwrap_active)
+    settings_label = read_agy_settings_model()
     try:
         with tempfile.TemporaryDirectory(prefix="gbx-models-") as td:
             tmp_proj = Path(td)
             cmd = (build_bwrap_prefix(tmp_proj, state_dir, mode="ask", agy_bin=agy_bin) if bwrap_active else []) + [exe, "models"]
             res = subprocess.run(cmd, cwd=tmp_proj, env=env, capture_output=True, text=True, timeout=timeout_sec, check=False)
-        models, default_model = parse_agy_models((res.stdout or "") + "\n" + (res.stderr or ""))
-        return {"models": models, "default_model": default_model}
+        models, default_model = parse_agy_models(
+            (res.stdout or "") + "\n" + (res.stderr or ""),
+            settings_model_label=settings_label,
+        )
+        return {"models": models, "default_model": default_model, "default_model_label": settings_label}
     except (OSError, subprocess.SubprocessError):
-        return {"models": [], "default_model": ""}
+        return {"models": [], "default_model": "", "default_model_label": settings_label}
+
+
+def read_project_runtime(proj_dir: Path) -> dict:
+    rt_path = proj_dir / ".collab" / "runtime.json"
+    if rt_path.is_symlink() or not rt_path.is_file():
+        return {}
+    try:
+        data = json.loads(rt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def write_project_runtime(
@@ -414,19 +449,13 @@ def write_project_runtime(
     *,
     agy_models: list[str] | None = None,
     default_model: str = "",
+    default_model_label: str = "",
     last_model: str = "",
 ) -> None:
     rt_path = proj_dir / ".collab" / "runtime.json"
     if rt_path.is_symlink():
         return
-    prev: dict = {}
-    if rt_path.is_file():
-        try:
-            loaded = json.loads(rt_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                prev = loaded
-        except (OSError, json.JSONDecodeError):
-            prev = {}
+    prev = read_project_runtime(proj_dir)
     prev_models = [str(x) for x in prev.get("agy_models", []) if isinstance(x, str)]
     merged_models: list[str] = []
     for item in [*(agy_models if agy_models is not None else prev_models), last_model]:
@@ -435,6 +464,7 @@ def write_project_runtime(
     data = {
         "updated_at": _now_iso(),
         "default_model": default_model or str(prev.get("default_model") or ""),
+        "default_model_label": default_model_label or str(prev.get("default_model_label") or ""),
         "last_model": last_model or str(prev.get("last_model") or ""),
         "agy_models": merged_models,
         "codex_models": list(VALID_CODEX_MODELS),
@@ -660,7 +690,10 @@ def _seed_agy_auth_files(src_dir: Path, dst_dir: Path) -> None:
             continue
         try:
             src_bytes = src.read_bytes()
-            if not src_bytes or (dst.is_file() and dst.stat().st_size > 0):
+            is_session_marker = (fname == "antigravity-oauth-token-unified-session")
+            if (not src_bytes and not is_session_marker) or (
+                dst.is_file() and (dst.stat().st_size > 0 or is_session_marker)
+            ):
                 continue
             fd, tmp_name = tempfile.mkstemp(prefix=f".{fname}.", dir=str(dst_dir))
             tmp = Path(tmp_name)
@@ -2482,13 +2515,22 @@ def process_ticket(
         return "failed"
 
     cid = run_res["cid"]
-    used_model = run_res.get("model") or eff_model or ""
+    rt_cur = read_project_runtime(proj_dir)
+    fallback_setting = read_agy_settings_model()
+    used_model = (
+        run_res.get("model")
+        or eff_model
+        or str(rt_cur.get("default_model") or "")
+        or (fallback_setting if VALID_MODEL.fullmatch(fallback_setting) else "")
+    )
     rc = run_res["rc"]
     steps_count = run_res["steps_count"]
     last_step = run_res["last_step"]
     last_result = run_res["last_result"]
     if used_model:
         write_project_runtime(proj_dir, last_model=used_model, default_model=(model or ""))
+        if cid:
+            write_project_session(proj_dir, cid, tid, model=used_model)
 
     if run_res["timed_out"]:
         msg = f"執行逾時 (超過 {timeout_sec}s)。"
@@ -2797,6 +2839,7 @@ def daemon(
                 write_project_runtime(
                     proj, agy_models=disc.get("models") or [],
                     default_model=model or str(disc.get("default_model") or ""),
+                    default_model_label=str(disc.get("default_model_label") or ""),
                 )
             except (OSError, ValueError):
                 pass

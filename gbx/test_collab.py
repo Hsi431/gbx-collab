@@ -1170,6 +1170,14 @@ class TestCollab(unittest.TestCase):
         self.assertEqual(models, ["gemini-pro-orchestrator-neon", "gemini-4-neon-high", "claude-4-sonnet"])
         self.assertEqual(default_m, "gemini-pro-orchestrator-neon")
 
+        models2, default_m2 = collab.parse_agy_models(
+            "gemini-4-neon-high             Gemini 4 Neon (High)\n"
+            "gemini-pro-orchestrator-neon   Orchestrator (Neon)\n",
+            settings_model_label="Orchestrator (Neon)",
+        )
+        self.assertEqual(models2, ["gemini-4-neon-high", "gemini-pro-orchestrator-neon"])
+        self.assertEqual(default_m2, "gemini-pro-orchestrator-neon")
+
         # 2. Invalid model rejected by parse_ticket / submit_ticket
         bad_req = self._write_ticket("bad-model.md", "---\nfrom: gemini\nto: agy\nmode: ask\nmodel: --bad flag\n---\nhi\n")
         with self.assertRaises(ValueError):
@@ -1233,6 +1241,25 @@ class TestCollab(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+        (self.proj / ".collab" / "requests" / f"{sub_res['id']}.md").unlink(missing_ok=True)
+
+        # 5. Empty ticket model + empty init.model falls back to runtime.json default_model
+        collab.write_project_runtime(self.proj, default_model="gemini-pro-orchestrator-neon", default_model_label="Orchestrator (Neon)")
+        self._write_ticket("m-2.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\ncheck fallback\n")
+        with (
+            patch.object(collab, "build_bwrap_prefix", return_value=[]),
+            patch.dict(os.environ, {
+                "FAKE_AGY_SCENARIO": "streaming",
+                "FAKE_AGY_RECORD": str(self.record_file),
+                "FAKE_CID": "cid-model-01",
+            }),
+        ):
+            res2 = collab.run_once(self.proj.name, root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+        self.assertEqual(res2, 1)
+        st2 = json.loads((self.proj / ".collab" / "status" / "m-2.json").read_text(encoding="utf-8"))
+        self.assertEqual(st2["model"], "gemini-pro-orchestrator-neon")
+        sess2 = collab.read_project_session(self.proj)
+        self.assertEqual(sess2["model"], "gemini-pro-orchestrator-neon")
 
     def test_host_pkg_install_approval_allowlist_and_auto_continue(self):
         # 1. Strict allowlist accepts safe package installs and rejects shell injection / escapes
@@ -1323,6 +1350,7 @@ class TestCollab(unittest.TestCase):
             (cli_dir / sub).mkdir(parents=True)
         (cli_dir / "settings.json").write_text("{}\n", encoding="utf-8")
         (cli_dir / "antigravity-oauth-token-unified").write_text("seed-token\n", encoding="utf-8")
+        (cli_dir / "antigravity-oauth-token-unified-session").write_bytes(b"")
         (cli_dir / "installation_id").write_text("inst-123\n", encoding="utf-8")
 
         with patch.object(Path, "home", return_value=fake_home):
@@ -1344,6 +1372,10 @@ class TestCollab(unittest.TestCase):
         seeded_tok = agy_home / "antigravity-oauth-token-unified"
         self.assertEqual(seeded_tok.read_text(encoding="utf-8"), "seed-token\n")
         self.assertEqual(seeded_tok.stat().st_mode & 0o777, 0o600)
+        seeded_sess = agy_home / "antigravity-oauth-token-unified-session"
+        self.assertTrue(seeded_sess.is_file())
+        self.assertEqual(seeded_sess.stat().st_size, 0)
+        self.assertEqual(seeded_sess.stat().st_mode & 0o777, 0o600)
         self.assertEqual((agy_home / "installation_id").read_text(encoding="utf-8"), "inst-123\n")
 
         # Clearing host token must NOT wipe gbx-collab's isolated token
