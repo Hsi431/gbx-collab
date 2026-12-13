@@ -1508,6 +1508,13 @@ def _exec_agy_stream(
         and ("bwrap:" in stderr_text or "namespace" in stderr_text or "Operation not permitted" in stderr_text)
     ):
         stderr_text = f"bwrap 路徑隔離啟動失敗（不自動降級，請檢查主機 bwrap 設定）: {stderr_text}"
+    elif (
+        bwrap_active
+        and isinstance(last_result, dict)
+        and "authentication" in str(last_result.get("error") or "").lower()
+    ):
+        hint = "沙盒內已隔離系統 Keyring，請先在主機終端執行 `gbx collab login` 完成一次檔案式登入。"
+        stderr_text = f"{hint}\n{stderr_text}".strip()
 
     return {
         "rc": rc,
@@ -2162,6 +2169,24 @@ def watch_stream(project_name: str | None = None, *, state_dir: Path | None = No
         return 0
 
 
+def login_sandboxed_agy(
+    *,
+    status_only: bool = False,
+    no_browser: bool = True,
+    agy_bin: str | None = None,
+) -> int:
+    """在與 daemon 相同的無 D-Bus bwrap 沙盒內執行 agy login，寫入檔案式 OAuth 憑證。"""
+    exe = agy_bin or "agy"
+    sub = ["login", "--status"] if status_only else (["login", "--no-browser"] if no_browser else ["login"])
+    bwrap_active = probe_bwrap()
+    env = _build_agy_env(bwrap_active=bwrap_active)
+    with tempfile.TemporaryDirectory(prefix="gbx-login-") as td:
+        tmp_proj = Path(td)
+        cmd = (build_bwrap_prefix(tmp_proj, mode="ask", agy_bin=agy_bin) if bwrap_active else []) + [exe, *sub]
+        res = subprocess.run(cmd, cwd=tmp_proj, env=env, check=False)
+        return res.returncode
+
+
 def render_service_unit(gbx_path: Path | None = None, *, allow_unsandboxed_work: bool = False) -> str:
     exe = gbx_path or (Path.home() / ".local/bin/gbx")
     home = Path.home()
@@ -2251,6 +2276,10 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
 
     p_tok = sub.add_parser("ui-token", help="顯示或輪替側邊欄本機 API 權杖")
     p_tok.add_argument("--rotate", action="store_true", help="產生新權杖並使舊權杖失效")
+
+    p_log = sub.add_parser("login", help="在無 D-Bus 沙盒內登入 agy（產生檔案式憑證供 daemon 使用）")
+    p_log.add_argument("--status", action="store_true", help="僅檢查沙盒內的 agy 登入狀態")
+    p_log.add_argument("--browser", action="store_true", help="嘗試自動開啟瀏覽器（預設 --no-browser）")
 
     p_svc = sub.add_parser("service", help="輸出 systemd --user 服務設定")
     p_svc.add_argument("--write", type=Path, help="寫入指定 unit 檔案路徑")
@@ -2395,6 +2424,9 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
     if args.sub == "ui-token":
         print(ensure_ui_token(sdir, rotate=args.rotate))
         return 0
+
+    if args.sub == "login":
+        return login_sandboxed_agy(status_only=args.status, no_browser=not args.browser)
 
     if args.sub == "watch":
         if args.project:

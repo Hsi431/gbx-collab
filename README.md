@@ -38,6 +38,7 @@ Gemini Web / Mobile  ──(Official Custom MCP + OAuth 2.1)──▶  GemBridge
 git clone https://github.com/Hsi431/gbx-collab.git ~/gbx-collab
 cd ~/gbx-collab
 ./install.sh --service   # omits --service if you prefer running `gbx collab daemon` manually
+gbx collab login         # one-time file-based agy OAuth inside the D-Bus-free bwrap sandbox
 ```
 
 > Using an AI coding agent? Point your agent at [`AGENTS.md`](AGENTS.md) and it has the full setup & verification contract.
@@ -82,6 +83,7 @@ In Gemini Web/Mobile (`@GemBridge`), ask Gemini to read `/workspace/COLLAB_PROTO
 | `gbx collab allow-cmd <cmds...>` | Add extra allowlisted command prefixes for `work` mode |
 | `gbx collab config` | Show host-side collab configuration |
 | `gbx collab ui-token [--rotate]` | Print or rotate the local Side Panel Bearer token |
+| `gbx collab login [--status]` | Sign in (or check auth) for `agy` inside the D-Bus-free `bwrap` sandbox |
 | `gbx collab pause` / `resume` | Emergency kill switch for automatic execution |
 | `gbx collab service [--write <path>]` | Print or write `systemd --user` unit file |
 

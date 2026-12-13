@@ -81,6 +81,9 @@ elif scenario == "resume_fail_then_ok":
 elif scenario == "resume_partial_edit":
     Path("partial_edit.txt").write_text("edited\\n", encoding="utf-8")
     sys.exit(1)
+elif scenario == "auth_error":
+    print(json.dumps({"event": "result", "result": {"status": "ERROR", "response": "", "error": "authentication failed or timed out"}}))
+    sys.exit(1)
 elif scenario == "hang_with_child":
     import subprocess, time
     subprocess.Popen(["sleep", "60"])
@@ -1025,6 +1028,29 @@ class TestCollab(unittest.TestCase):
             asset.write_bytes(b"B" * 128)
             s2 = collab._workspace_snapshot(self.proj, prev=s1)
         self.assertEqual(collab._diff_git_snapshots(s1, s2), ["M big_asset.bin"])
+
+        # Sandboxed login helper passes --status / --no-browser with whitelisted env, and auth failures surface login hint
+        with patch.object(collab, "probe_bwrap", return_value=False), patch.object(collab.subprocess, "run") as m_run:
+            m_run.return_value.returncode = 0
+            self.assertEqual(collab.cli(["login", "--status"], root=self.root, state_dir=self.state), 0)
+            self.assertEqual(m_run.call_args.args[0][-2:], ["login", "--status"])
+            self.assertEqual(collab.cli(["login"], root=self.root, state_dir=self.state), 0)
+            self.assertEqual(m_run.call_args.args[0][-2:], ["login", "--no-browser"])
+
+        cdir = collab.ensure_collab_dirs(self.proj)
+        auth_req = self._write_ticket("auth-1.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nhi\n")
+        st_auth = cdir / "status" / "auth-1.json"
+        with patch.object(collab, "build_bwrap_prefix", return_value=[]), patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "auth_error"}):
+            res_auth = collab._exec_agy_stream(
+                proj_dir=self.proj, collab_dir=cdir, tid="auth-1", mode="ask",
+                prompt="hi", read_dirs=[], extra_cmds=[], timeout_sec=30,
+                resume_cid=None, model=None, agy_bin=str(self.fake_agy),
+                status_path=st_auth, running_state={"id": "auth-1", "state": "running"},
+                state_dir=self.state, use_bwrap=True,
+            )
+        self.assertIn("gbx collab login", res_auth["stderr"])
+        auth_req.unlink(missing_ok=True)
+        st_auth.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
