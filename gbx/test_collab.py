@@ -1316,6 +1316,44 @@ class TestCollab(unittest.TestCase):
         st_tamper = json.loads((self.proj / ".collab" / "status" / f"{tamper_tid}.json").read_text(encoding="utf-8"))
         self.assertEqual(st_tamper["state"], "rejected")
 
+    def test_isolated_agy_auth_home_in_bwrap(self):
+        fake_home = self.base / "fake_home_auth"
+        cli_dir = fake_home / ".gemini" / "antigravity-cli"
+        for sub in ("brain", "conversations", "annotations", "log", "bin", "builtin"):
+            (cli_dir / sub).mkdir(parents=True)
+        (cli_dir / "settings.json").write_text("{}\n", encoding="utf-8")
+        (cli_dir / "antigravity-oauth-token-unified").write_text("seed-token\n", encoding="utf-8")
+        (cli_dir / "installation_id").write_text("inst-123\n", encoding="utf-8")
+
+        with patch.object(Path, "home", return_value=fake_home):
+            pref = collab.build_bwrap_prefix(self.proj, self.state, mode="work")
+
+        agy_home = (self.state / "agy-cli-home").resolve()
+        cli_idx = pref.index(str(cli_dir.resolve()))
+        self.assertEqual(pref[cli_idx - 2:cli_idx + 1], ["--bind", str(agy_home), str(cli_dir.resolve())])
+
+        for rw_sub in ("brain", "conversations", "annotations", "log"):
+            p_str = str((cli_dir / rw_sub).resolve())
+            idx = pref.index(p_str)
+            self.assertEqual(pref[idx - 1:idx + 2], ["--bind", p_str, p_str])
+        for ro_sub in ("bin", "builtin", "settings.json"):
+            p_str = str((cli_dir / ro_sub).resolve())
+            idx = pref.index(p_str)
+            self.assertEqual(pref[idx - 1:idx + 2], ["--ro-bind", p_str, p_str])
+
+        seeded_tok = agy_home / "antigravity-oauth-token-unified"
+        self.assertEqual(seeded_tok.read_text(encoding="utf-8"), "seed-token\n")
+        self.assertEqual(seeded_tok.stat().st_mode & 0o777, 0o600)
+        self.assertEqual((agy_home / "installation_id").read_text(encoding="utf-8"), "inst-123\n")
+
+        # Clearing host token must NOT wipe gbx-collab's isolated token
+        (cli_dir / "antigravity-oauth-token-unified").unlink()
+        seeded_tok.write_text("sandbox-refreshed-token\n", encoding="utf-8")
+        with patch.object(Path, "home", return_value=fake_home):
+            collab.build_bwrap_prefix(self.proj, self.state, mode="work")
+        self.assertEqual(seeded_tok.read_text(encoding="utf-8"), "sandbox-refreshed-token\n")
+        self.assertNotIn(str(self.state.resolve()), pref)
+
 
 if __name__ == "__main__":
     unittest.main()

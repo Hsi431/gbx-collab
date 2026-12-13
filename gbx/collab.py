@@ -394,14 +394,14 @@ def parse_agy_models(text: str) -> tuple[list[str], str]:
     return models, default_model
 
 
-def discover_agy_models(*, agy_bin: str | None = None, timeout_sec: float = 8.0) -> dict:
+def discover_agy_models(*, agy_bin: str | None = None, state_dir: Path | None = None, timeout_sec: float = 8.0) -> dict:
     exe = agy_bin or "agy"
     bwrap_active = probe_bwrap()
     env = _build_agy_env(bwrap_active=bwrap_active)
     try:
         with tempfile.TemporaryDirectory(prefix="gbx-models-") as td:
             tmp_proj = Path(td)
-            cmd = (build_bwrap_prefix(tmp_proj, mode="ask", agy_bin=agy_bin) if bwrap_active else []) + [exe, "models"]
+            cmd = (build_bwrap_prefix(tmp_proj, state_dir, mode="ask", agy_bin=agy_bin) if bwrap_active else []) + [exe, "models"]
             res = subprocess.run(cmd, cwd=tmp_proj, env=env, capture_output=True, text=True, timeout=timeout_sec, check=False)
         models, default_model = parse_agy_models((res.stdout or "") + "\n" + (res.stderr or ""))
         return {"models": models, "default_model": default_model}
@@ -650,6 +650,32 @@ def _build_agy_env(*, bwrap_active: bool) -> dict[str, str]:
     return env
 
 
+def _seed_agy_auth_files(src_dir: Path, dst_dir: Path) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _chmod_safe(dst_dir, 0o700)
+    for fname in ("antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session", "installation_id"):
+        src = src_dir / fname
+        dst = dst_dir / fname
+        if src.is_symlink() or not src.is_file() or dst.is_symlink():
+            continue
+        try:
+            src_bytes = src.read_bytes()
+            if not src_bytes or (dst.is_file() and dst.stat().st_size > 0):
+                continue
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{fname}.", dir=str(dst_dir))
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(src_bytes)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, dst)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+        except OSError:
+            pass
+
+
 def build_bwrap_prefix(
     proj_dir: Path,
     state_dir: Path | None = None,
@@ -658,7 +684,7 @@ def build_bwrap_prefix(
     read_dirs: list[Path] | None = None,
     agy_bin: str | None = None,
 ) -> list[str]:
-    del state_dir  # unused: $HOME itself is masked with an empty --tmpfs
+    sdir = (STATE if state_dir is None else state_dir).resolve()
     home_res = Path.home().resolve()
     proj_res = proj_dir.resolve()
     prefix = [
@@ -699,7 +725,21 @@ def build_bwrap_prefix(
 
     cli_dir = home_res / ".gemini" / "antigravity-cli"
     if cli_dir.is_dir() and not cli_dir.is_symlink():
-        prefix.extend(["--bind", str(cli_dir), str(cli_dir)])
+        # Isolate gbx-collab's OAuth token files from host Keyring refreshes that wipe shared unified token files
+        agy_home = sdir / "agy-cli-home"
+        _seed_agy_auth_files(cli_dir, agy_home)
+        prefix.extend(["--bind", str(agy_home), str(cli_dir)])
+        for sub in ("brain", "conversations", "annotations", "log"):
+            sd = cli_dir / sub
+            if sd.is_dir() and not sd.is_symlink():
+                prefix.extend(["--bind", str(sd), str(sd)])
+        for sub in ("bin", "builtin", "mcp", "plugin_cli_shims"):
+            sd = cli_dir / sub
+            if sd.is_dir() and not sd.is_symlink():
+                prefix.extend(["--ro-bind", str(sd), str(sd)])
+        cli_settings = cli_dir / "settings.json"
+        if cli_settings.is_file() and not cli_settings.is_symlink():
+            prefix.extend(["--ro-bind", str(cli_settings), str(cli_settings)])
         cfg_dir = home_res / ".gemini" / "config"
         if cfg_dir.is_dir() and not cfg_dir.is_symlink():
             prefix.extend(["--bind", str(cfg_dir), str(cfg_dir)])
@@ -2742,7 +2782,7 @@ def daemon(
         print(f"已復原 {recovered} 張中斷工單。", flush=True)
 
     def _refresh_runtime_models() -> None:
-        disc = discover_agy_models(agy_bin=agy_bin)
+        disc = discover_agy_models(agy_bin=agy_bin, state_dir=sdir)
         if httpd is not None:
             httpd.discovered_models = disc
         targets = [safe_project_dir(project_name, root=base)] if project_name else []
@@ -2970,6 +3010,7 @@ def login_sandboxed_agy(
     status_only: bool = False,
     no_browser: bool = True,
     agy_bin: str | None = None,
+    state_dir: Path | None = None,
 ) -> int:
     """在與 daemon 相同的無 D-Bus bwrap 沙盒內執行 agy login，寫入檔案式 OAuth 憑證。"""
     exe = agy_bin or "agy"
@@ -2978,7 +3019,7 @@ def login_sandboxed_agy(
     env = _build_agy_env(bwrap_active=bwrap_active)
     with tempfile.TemporaryDirectory(prefix="gbx-login-") as td:
         tmp_proj = Path(td)
-        cmd = (build_bwrap_prefix(tmp_proj, mode="ask", agy_bin=agy_bin) if bwrap_active else []) + [exe, *sub]
+        cmd = (build_bwrap_prefix(tmp_proj, state_dir, mode="ask", agy_bin=agy_bin) if bwrap_active else []) + [exe, *sub]
         res = subprocess.run(cmd, cwd=tmp_proj, env=env, check=False)
         return res.returncode
 
@@ -3227,7 +3268,7 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
         return 0
 
     if args.sub == "login":
-        return login_sandboxed_agy(status_only=args.status, no_browser=not args.browser)
+        return login_sandboxed_agy(status_only=args.status, no_browser=not args.browser, state_dir=sdir)
 
     if args.sub == "watch":
         if args.project:
