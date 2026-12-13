@@ -4,6 +4,8 @@
     : "http://127.0.0.1:18789";
 
   const el = (id) => document.getElementById(id);
+  let uiToken = "";
+  try { uiToken = localStorage.getItem("gbx_ui_token") || ""; } catch {}
   let stateData = null;
   let currentProject = "";
   let selectedTicketId = "";
@@ -15,6 +17,34 @@
   let approvalsInitialized = false;
   let es = null;
   let toastTimer = null;
+  let refreshDebounce = null;
+
+  function showAuthNeeded() {
+    el("authBanner").classList.remove("hidden");
+    el("connDot").className = "dot dot-off";
+    if (es) {
+      es.close();
+      es = null;
+    }
+  }
+
+  function apiFetch(path, opts = {}) {
+    const headers = Object.assign({}, opts.headers || {});
+    if (uiToken) headers["Authorization"] = `Bearer ${uiToken}`;
+    return fetch(`${API}${path}`, Object.assign({}, opts, { headers }));
+  }
+
+  function scheduleRefresh() {
+    if (refreshDebounce) return;
+    refreshDebounce = setTimeout(() => {
+      refreshDebounce = null;
+      refreshState();
+    }, 250);
+  }
+
+  function shQuote(s) {
+    return "'" + String(s).replace(/'/g, "'\\''") + "'";
+  }
 
   function showToast(msg) {
     const t = el("toast");
@@ -122,11 +152,12 @@
   }
 
   async function handleApproval(id, action, retry) {
-    const res = await fetch(`${API}/api/approve`, {
+    const res = await apiFetch("/api/approve", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id, action, retry }),
     });
+    if (res.status === 401) { showAuthNeeded(); return; }
     const data = await res.json();
     if (!res.ok) {
       showToast(data.error || "處理核准失敗");
@@ -138,11 +169,12 @@
   }
 
   async function toggleReadDir(projName, dirPath, add) {
-    const res = await fetch(`${API}/api/read-dirs`, {
+    const res = await apiFetch("/api/read-dirs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ project: projName, action: add ? "add" : "remove", path: dirPath }),
     });
+    if (res.status === 401) { showAuthNeeded(); return; }
     const data = await res.json();
     if (!res.ok) {
       showToast(data.error || "更新目錄失敗");
@@ -192,7 +224,8 @@
     const proj = getProject();
     if (!proj) return;
     try {
-      const res = await fetch(`${API}/api/browse?project=${encodeURIComponent(proj.name)}`, { cache: "no-store" });
+      const res = await apiFetch(`/api/browse?project=${encodeURIComponent(proj.name)}`, { cache: "no-store" });
+      if (res.status === 401) { showAuthNeeded(); return; }
       if (!res.ok) return;
       const data = await res.json();
       browseDirs = data.dirs || [];
@@ -214,7 +247,7 @@
   }
 
   function pillClass(state) {
-    const valid = ["idle", "pending", "running", "done", "denied", "failed", "rejected"];
+    const valid = ["idle", "pending", "deferred", "running", "done", "denied", "failed", "rejected"];
     return "pill pill-" + (valid.includes(state) ? state : "idle");
   }
 
@@ -284,7 +317,8 @@
   async function selectTicket(projName, tid) {
     selectedTicketId = tid;
     try {
-      const res = await fetch(`${API}/api/ticket?project=${encodeURIComponent(projName)}&id=${encodeURIComponent(tid)}`);
+      const res = await apiFetch(`/api/ticket?project=${encodeURIComponent(projName)}&id=${encodeURIComponent(tid)}`);
+      if (res.status === 401) { showAuthNeeded(); return; }
       if (!res.ok) return;
       detailData = await res.json();
       liveSteps = detailData.steps || [];
@@ -299,6 +333,7 @@
   function renderState() {
     if (!stateData) return;
     el("offlineBanner").classList.add("hidden");
+    el("authBanner").classList.add("hidden");
     el("connDot").className = "dot dot-on";
     renderApprovals();
 
@@ -407,7 +442,12 @@
 
   async function refreshState() {
     try {
-      const res = await fetch(`${API}/api/state`, { cache: "no-store" });
+      const res = await apiFetch("/api/state", { cache: "no-store" });
+      if (res.status === 401) {
+        el("offlineBanner").classList.add("hidden");
+        showAuthNeeded();
+        return;
+      }
       if (!res.ok) throw new Error("bad status");
       stateData = await res.json();
       renderState();
@@ -418,15 +458,21 @@
   }
 
   function connectSSE() {
-    if (es) es.close();
-    es = new EventSource(`${API}/api/stream`);
+    if (es) {
+      es.close();
+      es = null;
+    }
+    if (!uiToken) return;
+    es = new EventSource(`${API}/api/stream?token=${encodeURIComponent(uiToken)}`);
     es.onopen = () => {
       el("connDot").className = "dot dot-on";
       el("offlineBanner").classList.add("hidden");
+      el("authBanner").classList.add("hidden");
     };
     es.onmessage = (msg) => {
       try {
         const ev = JSON.parse(msg.data);
+        if (ev.replay) return;
         if (ev.project && ev.project === currentProject && (ev.event === "agy_step" || ev.event === "agy_denied")) {
           liveSteps.push(ev);
           if (liveSteps.length > 40) liveSteps = liveSteps.slice(-40);
@@ -436,8 +482,8 @@
           liveSteps = [];
           selectedTicketId = ev.id || "";
         }
-        if (["ticket_claimed", "agy_init", "ticket_done", "ticket_rejected", "daemon_state", "approval_needed", "approval_resolved", "config_updated"].includes(ev.event)) {
-          refreshState();
+        if (["ticket_claimed", "agy_init", "ticket_done", "ticket_rejected", "ticket_deferred", "daemon_state", "approval_needed", "approval_resolved", "config_updated"].includes(ev.event)) {
+          scheduleRefresh();
           if (ev.event === "config_updated" && el("dirPickerBox").open) loadBrowseDirs();
           if (ev.event === "ticket_done" && ev.project === currentProject && ev.id) {
             selectTicket(ev.project, ev.id);
@@ -471,12 +517,30 @@
   el("pauseBtn").addEventListener("click", async () => {
     if (!stateData) return;
     const ep = stateData.paused ? "/api/resume" : "/api/pause";
-    await fetch(`${API}${ep}`, { method: "POST" });
+    const res = await apiFetch(ep, { method: "POST" });
+    if (res.status === 401) { showAuthNeeded(); return; }
     await refreshState();
   });
 
   el("copyRestartBtn").addEventListener("click", () => {
     copyText("systemctl --user restart gbx-collab.service", "已複製重啟指令");
+  });
+
+  el("copyTokenCmdBtn").addEventListener("click", () => {
+    copyText("gbx collab ui-token", "已複製取得權杖指令");
+  });
+
+  el("authSaveBtn").addEventListener("click", async () => {
+    const val = (el("authTokenInput").value || "").trim();
+    if (!val) { showToast("請貼上權杖"); return; }
+    uiToken = val;
+    try { localStorage.setItem("gbx_ui_token", uiToken); } catch {}
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ gbx_ui_token: uiToken }).catch(() => {});
+    }
+    el("authTokenInput").value = "";
+    await refreshState();
+    connectSSE();
   });
 
   el("copyAllowReadBtn").addEventListener("click", () => {
@@ -488,17 +552,18 @@
     if (!proj) return;
     const cid = el("sessionCid").textContent;
     if (!cid || cid === "尚未建立") return;
-    copyText(`cd ${stateData.root}/${proj.name} && agy -r ${cid}`, "已複製接手指令");
+    copyText(`cd ${shQuote(stateData.root + "/" + proj.name)} && agy -r ${shQuote(cid)}`, "已複製接手指令");
   });
 
   el("resetSessionBtn").addEventListener("click", async () => {
     const proj = getProject();
     if (!proj) return;
-    await fetch(`${API}/api/reset-session`, {
+    const res = await apiFetch("/api/reset-session", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ project: proj.name }),
     });
+    if (res.status === 401) { showAuthNeeded(); return; }
     showToast("已清除此專案續聊對話");
     await refreshState();
   });
@@ -510,7 +575,7 @@
       showToast("請選擇專案並輸入內容");
       return;
     }
-    const res = await fetch(`${API}/api/submit`, {
+    const res = await apiFetch("/api/submit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -521,6 +586,7 @@
         body,
       }),
     });
+    if (res.status === 401) { showAuthNeeded(); return; }
     const data = await res.json();
     if (!res.ok) {
       showToast(data.error || "送單失敗");
@@ -555,7 +621,18 @@
     if (active) el("activeTimer").textContent = formatElapsed(active.started_at, null);
   }, 1000);
 
-  refreshState();
-  connectSSE();
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+    chrome.storage.local.get(["gbx_ui_token"]).then((res) => {
+      if (res && res.gbx_ui_token && !uiToken) uiToken = res.gbx_ui_token;
+      refreshState();
+      connectSSE();
+    }).catch(() => {
+      refreshState();
+      connectSSE();
+    });
+  } else {
+    refreshState();
+    connectSSE();
+  }
   setInterval(refreshState, 5000);
 })();

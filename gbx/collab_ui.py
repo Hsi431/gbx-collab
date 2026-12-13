@@ -1,7 +1,8 @@
-#!/usr/bin/python3 -P
+#!/usr/bin/env python3
 """Loopback-only HTTP + SSE monitor server for gbx collab Chrome Side Panel."""
 from __future__ import annotations
 
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -30,10 +31,20 @@ class CollabHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address, handler_cls, *, root: Path, state_dir: Path, browse_base: Path | None = None):
+    def __init__(
+        self,
+        server_address,
+        handler_cls,
+        *,
+        root: Path,
+        state_dir: Path,
+        browse_base: Path | None = None,
+        ui_token: str | None = None,
+    ):
         self.root = root
         self.state_dir = state_dir
         self.browse_base = browse_base
+        self.ui_token = ui_token if ui_token is not None else collab.ensure_ui_token(state_dir)
         super().__init__(server_address, handler_cls)
 
 
@@ -66,7 +77,11 @@ def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
             if not collab.VALID_PROJECT.fullmatch(entry.name):
                 continue
             tickets = collab.project_status(entry)
-            tickets.sort(key=lambda r: (str(r.get("started_at") or ""), str(r.get("id") or "")), reverse=True)
+            def _ticket_sort_key(r: dict):
+                st = str(r.get("state") or "")
+                prio = 2 if st == "running" else (1 if st in ("pending", "deferred") else 0)
+                return (prio, str(r.get("started_at") or ""), float(r.get("mtime") or 0.0), str(r.get("id") or ""))
+            tickets.sort(key=_ticket_sort_key, reverse=True)
             tickets = tickets[:30]
             for t in tickets:
                 if t.get("state") == "running" and collab.VALID_ID.fullmatch(str(t.get("id", ""))):
@@ -101,7 +116,14 @@ class CollabUIHandler(BaseHTTPRequestHandler):
         if not origin:
             return True, None
         p = self._port()
-        if origin.startswith("chrome-extension://") or origin in (f"http://127.0.0.1:{p}", f"http://localhost:{p}"):
+        if origin.startswith("chrome-extension://"):
+            allowed_ids = collab.load_config(self.server.state_dir).get("allowed_ext_ids") or []
+            if allowed_ids:
+                ext_id = origin.removeprefix("chrome-extension://").rstrip("/")
+                if ext_id not in allowed_ids:
+                    return False, origin
+            return True, origin
+        if origin in (f"http://127.0.0.1:{p}", f"http://localhost:{p}"):
             return True, origin
         return False, origin
 
@@ -117,12 +139,26 @@ class CollabUIHandler(BaseHTTPRequestHandler):
             return None
         return origin or ""
 
+    def _check_auth(self, origin: str, *, allow_query_token: bool = False) -> bool:
+        expected = self.server.ui_token
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        candidate = ""
+        if auth_hdr.lower().startswith("bearer "):
+            candidate = auth_hdr[7:].strip()
+        elif allow_query_token:
+            qs = parse_qs(urlparse(self.path).query)
+            candidate = (qs.get("token") or [""])[0].strip()
+        if not candidate or not hmac.compare_digest(candidate, expected):
+            self._send_json(401, {"error": "unauthorized"}, origin=origin or None)
+            return False
+        return True
+
     def _send_cors(self, origin: str | None) -> None:
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
     def _send_json(self, status: int, data: dict, *, origin: str | None) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -187,10 +223,14 @@ class CollabUIHandler(BaseHTTPRequestHandler):
             self._send_static("panel.js", "application/javascript; charset=utf-8", origin=origin)
             return
         if path == "/api/state":
+            if not self._check_auth(origin):
+                return
             payload = build_state_payload(self.server.root, self.server.state_dir, self._port())
             self._send_json(200, payload, origin=origin or None)
             return
         if path == "/api/ticket":
+            if not self._check_auth(origin):
+                return
             qs = parse_qs(parsed.query)
             proj_name = (qs.get("project") or [""])[0]
             tid = (qs.get("id") or [""])[0]
@@ -224,6 +264,8 @@ class CollabUIHandler(BaseHTTPRequestHandler):
             }, origin=origin or None)
             return
         if path == "/api/browse":
+            if not self._check_auth(origin):
+                return
             qs = parse_qs(parsed.query)
             proj_name = (qs.get("project") or [""])[0]
             try:
@@ -240,9 +282,22 @@ class CollabUIHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"project": proj_name, "dirs": dirs}, origin=origin or None)
             return
         if path == "/api/stream":
+            if not self._check_auth(origin, allow_query_token=True):
+                return
             self._handle_sse(origin=origin or None)
             return
         self._send_json(404, {"error": "not found"}, origin=origin or None)
+
+    @staticmethod
+    def _with_replay_flag(raw_line: str) -> str:
+        try:
+            obj = json.loads(raw_line)
+        except json.JSONDecodeError:
+            return raw_line
+        if isinstance(obj, dict):
+            obj["replay"] = True
+            return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        return raw_line
 
     def _handle_sse(self, *, origin: str | None) -> None:
         self.send_response(200)
@@ -255,12 +310,23 @@ class CollabUIHandler(BaseHTTPRequestHandler):
         stream_path = self.server.state_dir / "collab-stream.jsonl"
         pos = 0
         ino = None
+        next_id = 1
+        try:
+            last_id_raw = (self.headers.get("Last-Event-ID") or "").strip()
+            last_id = int(last_id_raw) if last_id_raw.isdigit() else 0
+        except ValueError:
+            last_id = 0
         try:
             if stream_path.is_file():
                 lines = stream_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                for line in lines[-40:]:
-                    if line.strip():
-                        self.wfile.write(f"data: {line}\n\n".encode("utf-8"))
+                total = len(lines)
+                start_idx = last_id if 0 < last_id <= total else max(0, total - 40)
+                for idx in range(start_idx, total):
+                    s = lines[idx].strip()
+                    if s:
+                        payload = self._with_replay_flag(s)
+                        self.wfile.write(f"id: {idx + 1}\ndata: {payload}\n\n".encode("utf-8"))
+                next_id = total + 1
                 st = stream_path.stat()
                 pos = st.st_size
                 ino = st.st_ino
@@ -281,7 +347,8 @@ class CollabUIHandler(BaseHTTPRequestHandler):
                             for line in fh:
                                 s = line.strip()
                                 if s:
-                                    self.wfile.write(f"data: {s}\n\n".encode("utf-8"))
+                                    self.wfile.write(f"id: {next_id}\ndata: {s}\n\n".encode("utf-8"))
+                                    next_id += 1
                                     sent = True
                             pos = fh.tell()
                 now = time.monotonic()
@@ -298,6 +365,8 @@ class CollabUIHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         origin = self._check_security()
         if origin is None:
+            return
+        if not self._check_auth(origin):
             return
         path = urlparse(self.path).path
         sdir = self.server.state_dir
@@ -413,10 +482,14 @@ def start_server(
     state_dir: Path | None = None,
     port: int = collab.DEFAULT_UI_PORT,
     browse_base: Path | None = None,
+    ui_token: str | None = None,
 ) -> tuple[CollabHTTPServer, threading.Thread]:
     base = collab.ROOT if root is None else root
     sdir = collab.STATE if state_dir is None else state_dir
-    httpd = CollabHTTPServer(("127.0.0.1", port), CollabUIHandler, root=base, state_dir=sdir, browse_base=browse_base)
+    httpd = CollabHTTPServer(
+        ("127.0.0.1", port), CollabUIHandler,
+        root=base, state_dir=sdir, browse_base=browse_base, ui_token=ui_token,
+    )
     thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
     thread.start()
     return httpd, thread

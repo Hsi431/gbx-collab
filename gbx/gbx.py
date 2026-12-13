@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -P
+#!/usr/bin/env python3
 """GBX – local companion for manual Gemini Web use."""
 import argparse
 import json

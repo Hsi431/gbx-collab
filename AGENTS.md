@@ -56,6 +56,7 @@ Instruct the user to load the unpacked Chrome extension manually:
 1. Ensure `gbx collab daemon` (or `gbx-collab.service`) is running on `127.0.0.1:18789`.
 2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `<repo>/gbx/chrome-ext`.
 3. Open Gemini Web (`https://gemini.google.com`) and click the extension icon to open the right-hand live AGY monitor.
+4. Instruct the user to run `gbx collab ui-token` privately in their terminal and paste the token into the Side Panel unlock bar once (**never** echo the token into chat logs).
 
 ## 5. Optional Host Read-Only References
 

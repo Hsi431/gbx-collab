@@ -40,16 +40,13 @@ scope: src/
 
 說明：本機端可由使用者透過側邊欄勾選或 `gbx collab allow-read` 掛載唯讀參考目錄（例如舊專案或筆記），讓 `agy` 在不改動外部檔案的前提下跨目錄查資料；實際已開放的唯讀目錄會在派單時自動告知 `agy`。若 `agy` 執行期間發現還需要某個外部目錄，也會透過被拒事件或回覆中的 `REQUEST_READ: <路徑>` 自動觸發側邊欄一鍵核准通知。
 
-寫完工單後，稍等幾秒檢查 `/workspace/<project>/.collab/status/<id>.json`：
+寫完工單後（建議先寫 `.tmp` 暫存檔再改名成 `<id>.md`，避免尚未寫完就被輪詢讀到），稍等幾秒檢查 `/workspace/<project>/.collab/status/<id>.json`：
 - 若狀態為 `running`，表示本機 `agy` 正在處理，此時請勿同時修改 `scope` 內的檔案。
+- 若狀態為 `deferred`，表示已達每小時執行上限，會自動排隊延後執行。
 - 狀態變成 `done`、`denied`、`failed` 或 `rejected` 後，讀取 `/workspace/<project>/.collab/responses/<id>.md` 查看結果與變更檔案。
-
-## 接手來自 agy 的工單
-
-當本機端派單給你時（`to: gemini`），先讀取 `/workspace/<project>/.collab/requests/<id>.md` 與 `/workspace/<project>/.collab/HANDOFF.md`，完成後將結果寫到 `/workspace/<project>/.collab/responses/<id>.md` 並更新 `HANDOFF.md`。
 
 ## 協作安全守則
 
 1. 嚴禁在 `.collab/` 任何檔案內寫入 API Key、Token、密碼或 Cookie。
 2. 不可越出指定專案目錄，也不要在 `.collab/` 內建立符號連結。
-3. 每次修改專案或完成交接後，務必更新 `/workspace/<project>/.collab/HANDOFF.md`。
+3. 本機端 `agy` 預設禁止直接修改 `.collab/` 目錄（避免工單自我寫入與狀態竄改），由 daemon 統一管理 `status/`、`responses/` 與 `session.json`；若有需要更新 `HANDOFF.md`，請由 Gemini 端整合回覆後更新。

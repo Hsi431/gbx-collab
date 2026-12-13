@@ -24,6 +24,18 @@
       <button id="copyRestartBtn" class="btn btn-xs" type="button">複製重啟指令</button>
     </section>
 
+    <section id="authBanner" class="card auth-card hidden">
+      <div class="auth-head">
+        <span class="approvals-title">需要本機 API 權杖驗證</span>
+        <button id="copyTokenCmdBtn" class="btn btn-xs" type="button">複製取得權杖指令</button>
+      </div>
+      <div class="auth-hint">在主機終端執行 `gbx collab ui-token`，將顯示的權杖貼入下方一次即可。</div>
+      <div class="auth-row">
+        <input id="authTokenInput" class="input mono" type="password" placeholder="貼上 ui-token…">
+        <button id="authSaveBtn" class="btn btn-primary btn-sm" type="button">儲存</button>
+      </div>
+    </section>
+
     <div id="toast" class="toast hidden"></div>
 
     <section id="approvalsCard" class="card approvals-card hidden">

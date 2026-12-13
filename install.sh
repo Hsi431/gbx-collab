@@ -23,6 +23,11 @@ for arg in "$@"; do
   esac
 done
 
+if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
+  echo "Error: Python 3.11+ is required (found $(python3 --version 2>&1))." >&2
+  exit 1
+fi
+
 mkdir -p "$WORKSPACE" "$BIN_DIR" "$SKILL_DIR"
 chmod 0770 "$WORKSPACE" 2>/dev/null || true
 

@@ -16,16 +16,17 @@ Gemini Web / Mobile  ──(Official Custom MCP + OAuth 2.1)──▶  GemBridge
 
 ## Key Features
 
-- **Zero Browser Automation / Zero Cookie Access**: The Chrome MV3 Side Panel (`gbx/chrome-ext/`) never injects scripts into Gemini Web, never reads Google cookies, and only talks to `127.0.0.1:18789` (strict `Host` and `chrome-extension://` `Origin` checks).
-- **Gemini → AGY Automatic Execution**: When Gemini Web or the Gemini Mobile App writes a ticket to `<project>/.collab/requests/<id>.md` (`to: agy`), `gbx collab daemon` atomically claims it, streams `agy` execution, and writes `<project>/.collab/status/<id>.json` and `responses/<id>.md` back for Gemini to read.
-- **Sticky Project Sessions (`--resume`)**: Saves each project's `conversation_id` in `.collab/session.json` so consecutive tickets automatically continue the same `agy` context (`session: continue` by default, or `session: new` / `gbx collab reset-session <project>`).
-- **Live Streaming & Terminal Attach**: View tool calls in real time in the Chrome Side Panel or terminal (`gbx collab watch`), and jump directly into the exact interactive `agy` session with `gbx collab attach <project>`.
-- **Host-Controlled Read-Only Reference Dirs**: Grant `agy` read-only access to legacy repos or notes outside `~/Gemini_Workspace` via `gbx collab allow-read <paths...>` (stored in `~/.local/share/gbx/collab-config.json`, unreachable from inside a GemBridge container).
-- **Strict Sandboxing & Guardrails**:
-  - Forces `agy --sandbox --disable-slash-commands`, strips `TMUX`/`TMUX_PANE`, and jails `cwd` to the target project directory.
-  - `ask` and `review` modes are strictly read-only (no `write_file`, no `bash`/`sh`/`python3`).
-  - `work` mode blocks `git push`, `sudo`, `rm -rf`, `docker`, `systemctl`, `curl`, `wget`, and `tmux` session commands.
-  - Rejects symlinks, enforces a 32 KiB ticket limit, deduplicates via `O_EXCL` atomic claims, enforces an hourly rate limit (default `20/h`), and provides an instant kill switch (`gbx collab pause` / `resume`).
+- **Zero Browser Automation / Zero Cookie Access**: The Chrome MV3 Side Panel (`gbx/chrome-ext/`) never injects scripts into Gemini Web, never reads Google cookies, and talks only to `127.0.0.1:18789` with strict `Host`/`Origin` checks and a local Bearer token (`gbx collab ui-token`).
+- **Gemini → AGY Automatic Execution**: When Gemini Web or the Gemini Mobile App writes a ticket to `<project>/.collab/requests/<id>.md` (`to: agy`), `gbx collab daemon` atomically claims it, streams `agy` execution, and writes `<project>/.collab/status/<id>.json` and `responses/<id>.md` back for Gemini to read. (For non-atomic writers, prefer writing `.tmp` and renaming; malformed files younger than 5s are retried on the next poll.)
+- **1-Click Read-Only Approvals & Folder Picker**: Denied external reads, `request_read:` frontmatter, or `REQUEST_READ:` replies surface an approval card + Chrome notification in the Side Panel, alongside a clickable host-folder checkbox picker.
+- **Sticky Project Sessions (`--resume`)**: Saves each project's `conversation_id` in `.collab/session.json` so consecutive tickets automatically continue the same `agy` context (`session: continue` by default, with automatic fresh-session fallback if a saved ID expires).
+- **Live Streaming & Terminal Attach**: View tool calls in real time in the Chrome Side Panel (`Last-Event-ID` SSE) or terminal (`gbx collab watch`), and jump directly into the exact interactive `agy` session with `gbx collab attach <project>`.
+- **Host-Controlled Read-Only Reference Dirs**: Grant `agy` read-only access to legacy repos or notes outside `~/Gemini_Workspace` via `gbx collab allow-read <paths...>` or the Side Panel picker (stored in `~/.local/share/gbx/collab-config.json`, unreachable from inside a GemBridge container).
+- **Defense-in-Depth Sandboxing**:
+  - Relies on `agy --sandbox --disable-slash-commands` for OS-level isolation, strips `TMUX`/`TMUX_PANE`, jails `cwd` to the target project, and kills the entire process group on timeout.
+  - Explicitly denies `write_file` inside `.collab/` (preventing self-dispatch or state tampering) and scopes `brain/` reads strictly to the active `conversation_id`.
+  - `ask`/`review` modes allow only exact read-only commands (`git status`, `git diff --stat`, `git log`, `ls`, `rg`); `work` mode omits raw `bash`/`sh` and includes secondary `permissions.deny` guardrails as defense-in-depth.
+  - Wraps ticket bodies in random per-run nonce tags, rejects symlinks, enforces a 32 KiB limit, deduplicates via `O_EXCL` atomic claims, defers rate-limited tickets (`deferred`), and provides `gbx collab pause` / `resume`.
 
 ## Quickstart
 
@@ -56,6 +57,7 @@ gembridge pair
 2. Enable **Developer mode**.
 3. Click **Load unpacked** and select `~/gbx-collab/gbx/chrome-ext`.
 4. Open Gemini Web (`https://gemini.google.com`) and click the extension icon to open the right-hand AGY monitor.
+5. On first launch, run `gbx collab ui-token` in your terminal and paste the token into the unlock bar once.
 
 ### 4. Test from Gemini Web or Mobile
 
@@ -77,6 +79,7 @@ In Gemini Web/Mobile (`@GemBridge`), ask Gemini to read `/workspace/COLLAB_PROTO
 | `gbx collab revoke-read <dirs...>` | Revoke read-only reference directories |
 | `gbx collab allow-cmd <cmds...>` | Add extra allowlisted command prefixes for `work` mode |
 | `gbx collab config` | Show host-side collab configuration |
+| `gbx collab ui-token [--rotate]` | Print or rotate the local Side Panel Bearer token |
 | `gbx collab pause` / `resume` | Emergency kill switch for automatic execution |
 | `gbx collab service [--write <path>]` | Print or write `systemd --user` unit file |
 
