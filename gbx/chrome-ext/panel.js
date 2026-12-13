@@ -194,6 +194,13 @@
       meta.append(h("span", null, item.project || "-"), h("span", null, item.ticket_id || "-"));
       const target = h("div", "apr-target mono", item.target || "");
       const reason = h("div", "apr-reason", item.reason || "請求唯讀外部目錄");
+      row.append(meta, target, reason);
+      if (item.cross_project) {
+        row.append(h("div", "apr-note", "跨專案唯讀（系統會自動隱藏對方的 .collab/）"));
+      }
+      if (Array.isArray(item.warnings) && item.warnings.length) {
+        row.append(h("div", "apr-warn", `目錄內偵測到疑似機密檔：${item.warnings.join("、")}`));
+      }
       const actions = h("div", "apr-actions");
 
       const bRetry = h("button", "btn-xs btn-amber", "開放並續做");
@@ -207,7 +214,7 @@
       bDeny.onclick = () => handleApproval(item.id, "deny", false);
 
       actions.append(bRetry, bAllow, bDeny);
-      row.append(meta, target, reason, actions);
+      row.append(actions);
       list.append(row);
     }
   }
@@ -349,11 +356,26 @@
       rd.textContent = "尚未設定（點下方勾選資料夾即可開放）";
     }
     const iso = $("isoStatus");
+    const isoBanner = $("isoBanner");
+    const isoInfo = stateData.isolation || {};
+    const bwrapOn = !!isoInfo.bwrap_active;
+    const allowUnsandboxed = !!isoInfo.allow_unsandboxed_work;
     if (iso) {
-      const bwrapOn = !!(stateData.isolation && stateData.isolation.bwrap_active);
       iso.textContent = bwrapOn
-        ? "OS 路徑遮罩已啟用 (bwrap)"
-        : "僅 agy --sandbox（未啟用 bwrap 路徑遮罩）";
+        ? "OS 路徑遮罩已啟用 (bwrap 白名單)"
+        : allowUnsandboxed
+          ? "未啟用 bwrap（已放行 unsandboxed work）"
+          : "未啟用 bwrap（work 已預設拒絕）";
+    }
+    if (isoBanner) {
+      if (stateData.isolation && !bwrapOn) {
+        isoBanner.textContent = allowUnsandboxed
+          ? "未啟用 bwrap 路徑隔離（已開啟 --allow-unsandboxed-work），work 與主機共用帳號權限。"
+          : "未啟用 bwrap 路徑隔離，目前僅允許 ask / review 唯讀單（work 已預設停用）。";
+        isoBanner.classList.remove("hidden");
+      } else {
+        isoBanner.classList.add("hidden");
+      }
     }
     renderHint();
   }

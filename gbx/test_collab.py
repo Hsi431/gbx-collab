@@ -207,7 +207,10 @@ class TestCollab(unittest.TestCase):
             "FAKE_AGY_RECORD": str(self.record_file),
             "FAKE_AGY_SCENARIO": "success",
         }):
-            n = collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+            n = collab.run_once(
+                "demo", root=self.root, state_dir=self.state,
+                agy_bin=str(self.fake_agy), allow_unsandboxed_work=True,
+            )
         self.assertEqual(n, 1)
 
         rec = json.loads(self.record_file.read_text(encoding="utf-8"))
@@ -233,17 +236,17 @@ class TestCollab(unittest.TestCase):
         self.assertFalse((self.proj / ".collab" / "status" / "t-gemini.json").exists())
 
         # Already claimed ticket is not executed a second time
-        self.assertEqual(collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy)), 0)
+        self.assertEqual(collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy), allow_unsandboxed_work=True), 0)
 
     def test_denied_failed_max_mode_rate_limit_and_pause(self):
         self._write_ticket("t-deny-1.md", "---\nfrom: gemini\nto: agy\nmode: work\n---\ntry push\n")
         with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "denied_result"}):
-            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy), allow_unsandboxed_work=True)
         self.assertEqual(json.loads((self.proj / ".collab/status/t-deny-1.json").read_text())["state"], "denied")
 
         self._write_ticket("t-deny-2.md", "---\nfrom: gemini\nto: agy\nmode: work\n---\ntry sudo\n")
         with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "denied_step"}):
-            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy))
+            collab.run_once("demo", root=self.root, state_dir=self.state, agy_bin=str(self.fake_agy), allow_unsandboxed_work=True)
         self.assertEqual(json.loads((self.proj / ".collab/status/t-deny-2.json").read_text())["state"], "denied")
 
         self._write_ticket("t-fail.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nfail\n")
@@ -597,14 +600,14 @@ class TestCollab(unittest.TestCase):
             collab.cli(["attach", "my proj", "--print-only"], root=self.root, state_dir=self.state)
         self.assertIn(f"cd '{sp_proj}' && agy -r cid-space-1", out.getvalue())
 
-        # #13: Per-ticket git diff ignores pre-existing dirty files
+        # #13: Per-ticket snapshot diff ignores pre-existing dirty files
         subprocess.run(["git", "-C", str(self.proj), "init"], check=True, capture_output=True)
         (self.proj / "pre_dirty.txt").write_text("before\n", encoding="utf-8")
         pre = collab._git_status_snapshot(self.proj)
         (self.proj / "ticket_new.txt").write_text("during\n", encoding="utf-8")
         post = collab._git_status_snapshot(self.proj)
         diff = collab._diff_git_snapshots(pre, post)
-        self.assertEqual(diff, ["?? ticket_new.txt"])
+        self.assertEqual(diff, ["A ticket_new.txt"])
 
         # #15: Stale --resume falls back to fresh conversation
         collab.write_project_session(self.proj, "cid-dead-0", "prev")
@@ -715,12 +718,13 @@ class TestCollab(unittest.TestCase):
         self.assertIsNotNone(snap)
         self.assertFalse(marker.exists())
 
-        # H2: bwrap prefix masks state_dir & binds .collab/.git read-only
+        # H2: whitelist bwrap prefix hides $HOME & binds .collab/.git read-only
         collab.ensure_collab_dirs(self.proj)
-        prefix = collab.build_bwrap_prefix(self.proj, self.state)
-        self.assertIn("--tmpfs", prefix)
-        self.assertIn(str(self.state.resolve()), prefix)
+        prefix = collab.build_bwrap_prefix(self.proj, self.state, mode="work")
         self.assertIn("--ro-bind", prefix)
+        self.assertIn("--tmpfs", prefix)
+        self.assertIn(str(Path.home().resolve()), prefix)
+        self.assertIn("--die-with-parent", prefix)
         self.assertIn(str((self.proj / ".collab").resolve()), prefix)
         self.assertIn(str((self.proj / ".git").resolve()), prefix)
 
@@ -745,7 +749,9 @@ class TestCollab(unittest.TestCase):
         collab.write_project_session(self.proj, "cid-keep-1", "prev")
         p_part = self._write_ticket("part-1.md", "---\nfrom: gemini\nto: agy\nmode: work\n---\npartial\n")
         with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "resume_partial_edit"}):
-            res_part = collab.process_ticket(self.proj, p_part, agy_bin=str(self.fake_agy), state_dir=self.state)
+            res_part = collab.process_ticket(
+                self.proj, p_part, agy_bin=str(self.fake_agy), state_dir=self.state, allow_unsandboxed_work=True,
+            )
         self.assertEqual(res_part, "failed")
         self.assertEqual(collab.read_project_session(self.proj)["conversation_id"], "cid-keep-1")
 
@@ -838,6 +844,97 @@ class TestCollab(unittest.TestCase):
             joined = "".join(collected)
             self.assertIn("after_rotate_live", joined)
             self.assertNotIn("rotated_old", joined)
+
+    def test_third_review_fixes(self):
+        # N1: whitelist bwrap read-only proj in ask mode, worktree .git file, sibling .collab masked + denied
+        collab.ensure_collab_dirs(self.proj)
+        sib = self.root / "sibling"
+        sib.mkdir()
+        collab.ensure_collab_dirs(sib)
+        (self.proj / ".git").write_text("gitdir: /tmp/fake-wt\n", encoding="utf-8")
+
+        pref_ask = collab.build_bwrap_prefix(self.proj, self.state, mode="ask", read_dirs=[sib])
+        proj_idx = pref_ask.index(str(self.proj.resolve()))
+        self.assertEqual(pref_ask[proj_idx - 1], "--ro-bind")
+        self.assertIn(str((self.proj / ".git").resolve()), pref_ask)
+        sib_collab_idx = pref_ask.index(str((sib / ".collab").resolve()))
+        self.assertEqual(pref_ask[sib_collab_idx - 1], "--tmpfs")
+
+        settings = json.loads(collab.build_agy_settings(self.proj, "ask", read_dirs=[sib]))
+        self.assertIn(f"read_file({sib}/.collab/)", settings["permissions"]["deny"])
+
+        # N2: pure-Python snapshot ignores custom git filter + .gitattributes & tracks A/M/D without git
+        (self.proj / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
+        plain = self.root / "no-git-proj"
+        plain.mkdir()
+        (plain / "keep.txt").write_text("v1\n", encoding="utf-8")
+        (plain / "drop.txt").write_text("bye\n", encoding="utf-8")
+        p1 = collab._workspace_snapshot(plain)
+        (plain / "keep.txt").write_text("v2\n", encoding="utf-8")
+        (plain / "drop.txt").unlink()
+        (plain / "added.txt").write_text("new\n", encoding="utf-8")
+        p2 = collab._workspace_snapshot(plain)
+        self.assertEqual(collab._diff_git_snapshots(p1, p2), ["A added.txt", "M keep.txt", "D drop.txt"])
+
+        # N3: work rejected when bwrap unavailable unless allow_unsandboxed_work=True; ask still works
+        with patch.object(collab, "probe_bwrap", return_value=False):
+            p_w = self._write_ticket("n3-work.md", "---\nfrom: gemini\nto: agy\nmode: work\n---\nedit\n")
+            res_w = collab.process_ticket(self.proj, p_w, agy_bin=str(self.fake_agy), state_dir=self.state)
+            self.assertEqual(res_w, "rejected")
+            st_w = json.loads((self.proj / ".collab/status/n3-work.json").read_text())
+            self.assertEqual(st_w["next_action"], "enable_bwrap_or_flag")
+
+            p_a = self._write_ticket("n3-ask.md", "---\nfrom: gemini\nto: agy\nmode: ask\n---\nquestion\n")
+            with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "success"}):
+                self.assertEqual(collab.process_ticket(self.proj, p_a, agy_bin=str(self.fake_agy), state_dir=self.state), "done")
+
+            p_w2 = self._write_ticket("n3-work-ok.md", "---\nfrom: gemini\nto: agy\nmode: work\n---\nedit2\n")
+            with patch.dict(os.environ, {"FAKE_AGY_SCENARIO": "success"}):
+                self.assertEqual(
+                    collab.process_ticket(
+                        self.proj, p_w2, agy_bin=str(self.fake_agy), state_dir=self.state, allow_unsandboxed_work=True,
+                    ),
+                    "done",
+                )
+
+        # N4: home dotdirs & snap rejected, sibling project allowed (while workspace root rejected)
+        for sub in (".password-store", ".cargo", "snap"):
+            d = Path.home() / sub
+            if d.is_dir() and not d.is_symlink():
+                with self.assertRaises(ValueError, msg=sub):
+                    collab.validate_allow_read_path(str(d), workspace_root=self.root)
+        self.assertEqual(collab.validate_allow_read_path(str(sib), workspace_root=self.root), sib.resolve())
+        with self.assertRaises(ValueError):
+            collab.validate_allow_read_path(str(sib / ".collab"), workspace_root=self.root)
+
+        # N6: live daemon_pid + matching start_ticks prevents recover_orphaned_tickets from killing active run-once
+        my_pid = os.getpid()
+        my_ticks = collab._proc_start_ticks(my_pid)
+        proc_child = subprocess.Popen(["sleep", "5"])
+        self.addCleanup(lambda: (proc_child.kill(), proc_child.wait()))
+        live_st = sib / ".collab/status/live-runonce.json"
+        live_st.write_text(json.dumps({
+            "id": "live-runonce", "state": "running", "mode": "work",
+            "daemon_pid": proc_child.pid, "daemon_start_ticks": collab._proc_start_ticks(proc_child.pid),
+            "pid": proc_child.pid, "proc_start_ticks": collab._proc_start_ticks(proc_child.pid),
+        }), encoding="utf-8")
+        self.assertIsNotNone(my_ticks)
+        self.assertEqual(collab.recover_orphaned_tickets(root=self.root, state_dir=self.state), 0)
+        self.assertIsNone(proc_child.poll())
+
+        # N7: secret file warning scan + cross_project flag
+        (sib / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (sib / ".env.example").write_text("SECRET=\n", encoding="utf-8")
+        (sib / "id_rsa").write_text("KEY\n", encoding="utf-8")
+        apr = collab.enqueue_approval(
+            project="demo", ticket_id="n7-1", kind="read_dir", target=str(sib),
+            reason="check sib", proj_dir=self.proj, state_dir=self.state,
+        )
+        self.assertIsNotNone(apr)
+        self.assertTrue(apr["cross_project"])
+        self.assertIn(".env", apr["warnings"])
+        self.assertIn("id_rsa", apr["warnings"])
+        self.assertNotIn(".env.example", apr["warnings"])
 
 
 if __name__ == "__main__":

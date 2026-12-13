@@ -46,28 +46,28 @@ DENY_CMDS = (
     "git push", "git config", "sudo", "rm -rf", "docker", "systemctl", "curl", "wget",
     "tmux kill-server", "tmux kill-session", "tmux new-session", "tmux new", "tmux send-keys",
 )
-_SENSITIVE_SYS_DIRS = (Path("/etc"), Path("/proc"), Path("/sys"), Path("/dev"))
-_SENSITIVE_HOME_SUBDIRS = (
-    ".ssh", ".gnupg", ".aws", ".gemini", ".claude", ".codex",
-    ".local/share/gbx", ".local/share/keyrings", ".config",
-    ".kube", ".docker", ".mozilla", ".pki",
+_SENSITIVE_SYS_DIRS = (
+    Path("/etc"), Path("/proc"), Path("/sys"), Path("/dev"), Path("/var"),
+    Path("/usr"), Path("/root"), Path("/boot"), Path("/run"),
+    Path("/bin"), Path("/sbin"), Path("/lib"), Path("/lib64"),
 )
-_BWRAP_MASK_HOME_SUBDIRS = (
-    ".ssh", ".gnupg", ".aws", ".claude", ".codex",
-    ".local/share/keyrings", ".kube", ".docker", ".mozilla", ".pki",
-    ".config/gh", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware",
+_BLOCKED_HOME_TOP_DIRS = frozenset({"snap", "Library", "AppData"})
+_BWRAP_RO_HOME_SUBDIRS = (
+    ".local/bin", ".local/lib", ".local/pipx", ".nvm", ".fnm", ".volta",
+    ".bun", ".cargo", ".rustup", ".pyenv", ".rbenv", ".sdkman", ".asdf",
+    ".mise", ".gitconfig",
 )
-_SAFE_GIT_ARGS = (
-    "-c", "core.fsmonitor=false",
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "core.attributesfile=/dev/null",
-    "-c", "core.autocrlf=false",
-    "-c", "diff.external=",
-    "-c", "core.pager=cat",
-    "-c", "filter.lfs.clean=",
-    "-c", "filter.lfs.smudge=",
-    "--no-optional-locks",
-)
+_SNAPSHOT_SKIP_DIRS = frozenset({
+    ".git", ".collab", "node_modules", ".venv", "venv", "__pycache__",
+    ".pytest_cache", ".mypy_cache", "dist", "build", ".next", ".cache",
+})
+_SNAPSHOT_MAX_FILES = 20000
+_SECRET_EXACT = frozenset({
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    ".npmrc", ".netrc", ".pypirc", ".git-credentials",
+    "credentials.json", "secrets.json", "secrets.yaml", "secrets.yml",
+})
+_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx")
 _MAX_HASH_BYTES = 16 * 1024 * 1024
 _BWRAP_CACHE: dict[str, bool] = {}
 
@@ -230,10 +230,14 @@ def validate_allow_read_path(raw: str, *, workspace_root: Path | None = None) ->
     for sys_dir in _SENSITIVE_SYS_DIRS:
         if res == sys_dir or res.is_relative_to(sys_dir) or sys_dir.is_relative_to(res):
             raise ValueError(f"不允許開放系統目錄: {res}")
-    for sub in _SENSITIVE_HOME_SUBDIRS:
-        sens = (home_res / sub).resolve()
-        if res == sens or res.is_relative_to(sens) or sens.is_relative_to(res):
-            raise ValueError(f"不允許開放或涵蓋敏感設定目錄: {res}")
+    if res.is_relative_to(home_res):
+        rel = res.relative_to(home_res)
+        if any(part.startswith(".") for part in rel.parts):
+            raise ValueError(f"不允許開放家目錄下的隱藏或設定目錄: {res}")
+        if rel.parts and rel.parts[0] in _BLOCKED_HOME_TOP_DIRS:
+            raise ValueError(f"不允許開放受保護目錄: {res}")
+    elif any(part in (".collab", ".git") or part.startswith(".") for part in res.parts[1:]):
+        raise ValueError(f"不允許開放包含隱藏設定檔的目錄: {res}")
     return res
 
 
@@ -495,6 +499,11 @@ def build_agy_settings(
         deny.append(f"write_file({_dir_prefix(proj_real / '.collab')})")
         deny.append(f"write_file({_dir_prefix(proj_real / '.git')})")
         deny.append(f"write_file({proj_real / '.gitattributes'})")
+    for rdir in read_dirs or []:
+        deny.append(f"read_file({_dir_prefix(rdir / '.collab')})")
+        rdir_real = rdir.resolve()
+        if rdir_real != rdir:
+            deny.append(f"read_file({_dir_prefix(rdir_real / '.collab')})")
     return json.dumps({"permissions": {"allow": allow, "deny": deny}}, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -507,7 +516,7 @@ def probe_bwrap() -> bool:
         return False
     try:
         res = subprocess.run(
-            ["bwrap", "--dev-bind", "/", "/", "true"],
+            ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--", "true"],
             capture_output=True, timeout=2, check=False,
         )
         ok = res.returncode == 0
@@ -517,29 +526,76 @@ def probe_bwrap() -> bool:
     return ok
 
 
-def isolation_status() -> dict:
-    return {"bwrap_available": bool(shutil.which("bwrap")), "bwrap_active": probe_bwrap()}
+def isolation_status(*, allow_unsandboxed_work: bool = False) -> dict:
+    return {
+        "bwrap_available": bool(shutil.which("bwrap")),
+        "bwrap_active": probe_bwrap(),
+        "allow_unsandboxed_work": bool(allow_unsandboxed_work),
+    }
 
 
-def build_bwrap_prefix(proj_dir: Path, state_dir: Path | None) -> list[str]:
-    prefix = ["bwrap", "--dev-bind", "/", "/"]
-    sdir = (STATE if state_dir is None else state_dir).resolve()
-    if sdir.is_dir() and not sdir.is_symlink():
-        prefix.extend(["--tmpfs", str(sdir)])
+def build_bwrap_prefix(
+    proj_dir: Path,
+    state_dir: Path | None = None,
+    *,
+    mode: str = "work",
+    read_dirs: list[Path] | None = None,
+    agy_bin: str | None = None,
+) -> list[str]:
+    del state_dir  # unused: $HOME itself is masked with an empty --tmpfs
     home_res = Path.home().resolve()
-    for sub in _BWRAP_MASK_HOME_SUBDIRS:
-        target = (home_res / sub).resolve()
-        if target.is_dir() and not target.is_symlink():
-            prefix.extend(["--tmpfs", str(target)])
-    collab_res = (proj_dir / ".collab").resolve()
+    proj_res = proj_dir.resolve()
+    prefix = [
+        "bwrap", "--die-with-parent",
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--tmpfs", str(home_res),
+    ]
+    for sub in _BWRAP_RO_HOME_SUBDIRS:
+        target = home_res / sub
+        if target.exists() and not target.is_symlink():
+            prefix.extend(["--ro-bind", str(target), str(target)])
+    if agy_bin:
+        agy_p = Path(agy_bin).expanduser()
+        if agy_p.exists() and not agy_p.is_symlink():
+            agy_res = agy_p.resolve()
+            if agy_res.is_relative_to(home_res):
+                prefix.extend(["--ro-bind", str(agy_res), str(agy_res)])
+
+    cli_dir = home_res / ".gemini" / "antigravity-cli"
+    if cli_dir.is_dir() and not cli_dir.is_symlink():
+        prefix.extend(["--bind", str(cli_dir), str(cli_dir)])
+        cfg_dir = home_res / ".gemini" / "config"
+        if cfg_dir.is_dir() and not cfg_dir.is_symlink():
+            prefix.extend(["--bind", str(cfg_dir), str(cfg_dir)])
+        for fname in ("GEMINI.md", "settings.json"):
+            fp = home_res / ".gemini" / fname
+            if fp.is_file() and not fp.is_symlink():
+                prefix.extend(["--ro-bind", str(fp), str(fp)])
+    elif (home_res / ".gemini").is_dir() and not (home_res / ".gemini").is_symlink():
+        prefix.extend(["--bind", str(home_res / ".gemini"), str(home_res / ".gemini")])
+
+    prefix.extend(["--bind" if mode == "work" else "--ro-bind", str(proj_res), str(proj_res)])
+    collab_res = proj_res / ".collab"
     if collab_res.is_dir() and not collab_res.is_symlink():
         prefix.extend(["--ro-bind", str(collab_res), str(collab_res)])
-    git_res = (proj_dir / ".git").resolve()
-    if git_res.is_dir() and not git_res.is_symlink():
+    git_res = proj_res / ".git"
+    if git_res.exists() and not git_res.is_symlink():
         prefix.extend(["--ro-bind", str(git_res), str(git_res)])
-    gitattr_res = (proj_dir / ".gitattributes").resolve()
+    gitattr_res = proj_res / ".gitattributes"
     if gitattr_res.is_file() and not gitattr_res.is_symlink():
         prefix.extend(["--ro-bind", str(gitattr_res), str(gitattr_res)])
+
+    for rdir in read_dirs or []:
+        rres = rdir.resolve()
+        if not rres.is_dir() or rres.is_symlink() or rres.is_relative_to(proj_res):
+            continue
+        prefix.extend(["--ro-bind", str(rres), str(rres)])
+        r_collab = rres / ".collab"
+        if r_collab.is_dir() and not r_collab.is_symlink():
+            prefix.extend(["--tmpfs", str(r_collab)])
     prefix.append("--")
     return prefix
 
@@ -717,6 +773,35 @@ def extract_requested_reads(text: str) -> list[str]:
     return out
 
 
+def _scan_dir_warnings(target_dir: Path) -> list[str]:
+    hits: list[str] = []
+    seen_hits: set[str] = set()
+    scanned = 0
+    base = target_dir.resolve()
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(base)
+        if len(rel_dir.parts) >= 2:
+            dirnames[:] = []
+        else:
+            dirnames[:] = [d for d in sorted(dirnames) if d not in (".git", ".collab", "node_modules")]
+        for fn in sorted(filenames):
+            scanned += 1
+            if scanned > 200 or len(hits) >= 6:
+                return hits
+            low = fn.lower()
+            is_env = low == ".env" or (
+                low.startswith(".env.")
+                and not low.endswith((".example", ".sample", ".template", ".dist"))
+            )
+            is_sec = is_env or low in _SECRET_EXACT or low.endswith(_SECRET_SUFFIXES)
+            if is_sec:
+                rel_name = (rel_dir / fn).as_posix() if rel_dir.parts else fn
+                if rel_name not in seen_hits:
+                    seen_hits.add(rel_name)
+                    hits.append(rel_name)
+    return hits
+
+
 def enqueue_approval(
     *,
     project: str,
@@ -736,6 +821,7 @@ def enqueue_approval(
     for existing in items:
         if existing.get("project") == project and existing.get("kind") == kind and existing.get("target") == norm:
             return existing
+    ws_res = proj_dir.parent.resolve()
     item = {
         "id": f"apr-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
         "ts": _now_iso(),
@@ -744,6 +830,8 @@ def enqueue_approval(
         "kind": kind,
         "target": norm,
         "reason": reason[:200],
+        "warnings": _scan_dir_warnings(Path(norm)),
+        "cross_project": Path(norm).resolve().is_relative_to(ws_res),
     }
     items.append(item)
     save_approvals(items[-30:], state_dir)
@@ -917,17 +1005,6 @@ def parse_agy_stream(stdout_text: str) -> dict:
     }
 
 
-def _safe_git_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env.update({
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_ATTR_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_EXTERNAL_DIFF": "",
-    })
-    return env
-
-
 def _file_fingerprint(full: Path) -> bytes:
     try:
         if full.is_symlink():
@@ -946,77 +1023,46 @@ def _file_fingerprint(full: Path) -> bytes:
         return b"ERR"
 
 
-def _git_status_snapshot(proj_dir: Path) -> dict[str, tuple[str, bytes]] | None:
-    git_env = _safe_git_env()
-    top_res = subprocess.run(
-        ["git", *_SAFE_GIT_ARGS, "-C", str(proj_dir), "rev-parse", "--show-toplevel"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", env=git_env, check=False,
-    )
-    if top_res.returncode != 0:
-        return None
-    toplevel = Path(top_res.stdout.strip()).resolve()
-    proj_res = proj_dir.resolve()
-    try:
-        rel_proj = proj_res.relative_to(toplevel).as_posix()
-    except ValueError:
-        rel_proj = ""
-    collab_prefix = ".collab" if rel_proj in ("", ".") else f"{rel_proj}/.collab"
-
-    res = subprocess.run(
-        ["git", *_SAFE_GIT_ARGS, "-C", str(proj_dir), "status", "--porcelain", "-z", "-uall", "--", "."],
-        capture_output=True, env=git_env, check=False,
-    )
-    if res.returncode != 0:
-        return None
-
-    snap: dict[str, tuple[str, bytes]] = {}
-    entries = res.stdout.split(b"\0")
-    i = 0
-    while i < len(entries):
-        rec = entries[i]
-        i += 1
-        if not rec or len(rec) < 4:
-            continue
-        xy = rec[:2].decode("ascii", "replace")
-        p1 = rec[3:].decode("utf-8", "surrogateescape")
-        p2 = ""
-        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
-            if i < len(entries) and entries[i]:
-                p2 = entries[i].decode("utf-8", "surrogateescape")
-                i += 1
-        if (p1 == collab_prefix or p1.startswith(collab_prefix + "/")) and (
-            not p2 or p2 == collab_prefix or p2.startswith(collab_prefix + "/")
-        ):
-            continue
-        key = f"{p1} -> {p2}" if p2 else p1
-        full = toplevel / (p2 or p1)
-        snap[key] = (xy, _file_fingerprint(full))
+def _workspace_snapshot(proj_dir: Path) -> dict[str, bytes]:
+    base = proj_dir.resolve()
+    snap: dict[str, bytes] = {}
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in _SNAPSHOT_SKIP_DIRS]
+        for fn in sorted(filenames):
+            full = Path(dirpath) / fn
+            rel = full.relative_to(base).as_posix()
+            snap[rel] = _file_fingerprint(full)
+            if len(snap) >= _SNAPSHOT_MAX_FILES:
+                return snap
     return snap
 
 
+_git_status_snapshot = _workspace_snapshot
+
+
 def _diff_git_snapshots(
-    pre: dict[str, tuple[str, bytes]] | None,
-    post: dict[str, tuple[str, bytes]] | None,
+    pre: dict[str, bytes] | None,
+    post: dict[str, bytes] | None,
 ) -> list[str]:
     if post is None:
         return []
     if pre is None:
-        return [f"{xy} {k}" for k, (xy, _) in sorted(post.items())]
+        return [f"A {k}" for k in sorted(post)]
     changed: list[str] = []
     for k, val in sorted(post.items()):
-        if pre.get(k) != val:
-            changed.append(f"{val[0]} {k}")
+        if k not in pre:
+            changed.append(f"A {k}")
+        elif pre[k] != val:
+            changed.append(f"M {k}")
     for k in sorted(pre):
         if k not in post:
-            changed.append(f"removed {k}")
+            changed.append(f"D {k}")
     return changed
 
 
 def list_changed_files(proj_dir: Path) -> list[str]:
-    snap = _git_status_snapshot(proj_dir)
-    if not snap:
-        return []
-    return [f"{xy} {k}" for k, (xy, _) in sorted(snap.items())]
+    snap = _workspace_snapshot(proj_dir)
+    return [f"A {k}" for k in sorted(snap)]
 
 
 def claim_ticket(status_path: Path, initial: dict) -> bool:
@@ -1199,6 +1245,7 @@ def _exec_agy_stream(
     running_state: dict,
     state_dir: Path | None,
     use_bwrap: bool | None = None,
+    allow_unsandboxed_work: bool = False,
 ) -> dict:
     settings_json = build_agy_settings(
         proj_dir, mode, read_dirs=read_dirs, extra_cmds=extra_cmds, conversation_id=resume_cid,
@@ -1218,8 +1265,14 @@ def _exec_agy_stream(
         cmd.extend(["--model", model])
     bwrap_active = probe_bwrap() if use_bwrap is None else use_bwrap
     if bwrap_active:
-        cmd = build_bwrap_prefix(proj_dir, state_dir) + cmd
+        cmd = build_bwrap_prefix(
+            proj_dir, state_dir, mode=mode, read_dirs=read_dirs, agy_bin=agy_bin,
+        ) + cmd
     env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    if bwrap_active:
+        env["XDG_CACHE_HOME"] = "/tmp/.cache"
+        env["NPM_CONFIG_CACHE"] = "/tmp/.npm"
+        env["PIP_CACHE_DIR"] = "/tmp/.pip"
 
     proc = subprocess.Popen(
         cmd,
@@ -1237,6 +1290,7 @@ def _exec_agy_stream(
     running_state["pid"] = proc.pid
     running_state["proc_start_ticks"] = _proc_start_ticks(proc.pid)
     running_state["daemon_pid"] = os.getpid()
+    running_state["daemon_start_ticks"] = _proc_start_ticks(os.getpid())
     _write_status(status_path, running_state)
 
     stderr_chunks: list[str] = []
@@ -1379,12 +1433,23 @@ def _exec_agy_stream(
         and ("bwrap:" in stderr_text or "namespace" in stderr_text or "Operation not permitted" in stderr_text)
     ):
         _BWRAP_CACHE["ok"] = False
+        if mode == "work" and not allow_unsandboxed_work:
+            return {
+                "rc": rc,
+                "timed_out": timed_out,
+                "cid": cid,
+                "last_result": last_result,
+                "step_denied": step_denied,
+                "steps_count": steps_count,
+                "last_step": last_step,
+                "stderr": f"bwrap 路徑隔離啟動失敗，預設拒絕對 work 降級執行: {stderr_text}",
+            }
         return _exec_agy_stream(
             proj_dir=proj_dir, collab_dir=collab_dir, tid=tid, mode=mode,
             prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
             timeout_sec=timeout_sec, resume_cid=resume_cid, model=model,
             agy_bin=agy_bin, status_path=status_path, running_state=running_state,
-            state_dir=state_dir, use_bwrap=False,
+            state_dir=state_dir, use_bwrap=False, allow_unsandboxed_work=allow_unsandboxed_work,
         )
 
     return {
@@ -1411,6 +1476,7 @@ def process_ticket(
     state_dir: Path | None = None,
     min_malformed_age: float = 5.0,
     min_settle_age: float = 0.0,
+    allow_unsandboxed_work: bool = False,
 ) -> str | None:
     if ticket_path.name.startswith(".") or ticket_path.suffix != ".md":
         return None
@@ -1468,6 +1534,19 @@ def process_ticket(
         )
         return "rejected"
 
+    if mode == "work" and not probe_bwrap() and not allow_unsandboxed_work:
+        if not claim_ticket(status_path, {
+            "id": tid, "state": "running", "mode": mode, "from": ticket["from"], "to": ticket["to"], "started_at": started_at,
+        }):
+            return None
+        reason = "未啟用 bwrap 路徑隔離，預設拒絕自動執行 work 工單；請啟用 bwrap 或以 --allow-unsandboxed-work 啟動。"
+        _finish_ticket(
+            proj_dir, collab_dir, tid, mode, "rejected",
+            started_at=started_at, summary=reason, body=reason, completed=False, next_action="enable_bwrap_or_flag",
+            state_dir=state_dir, extra={"from": ticket["from"], "to": ticket["to"], "response_text": ""},
+        )
+        return "rejected"
+
     if not peek_rate_limit(max_per_hour, state_dir=state_dir):
         if status_path.exists() or status_path.is_symlink():
             return None
@@ -1494,7 +1573,14 @@ def process_ticket(
     if not claim_ticket(status_path, running_state):
         return None
 
-    check_rate_limit(max_per_hour, state_dir=state_dir)
+    if not check_rate_limit(max_per_hour, state_dir=state_dir):
+        reason = f"已達每小時執行上限 ({max_per_hour}/h)，暫緩排隊稍後自動重試。"
+        _write_status(status_path, {
+            "id": tid, "state": "deferred", "mode": mode, "from": ticket["from"], "to": ticket["to"],
+            "started_at": started_at, "summary": reason, "next_action": "wait_rate_limit",
+        })
+        append_stream(state_dir, {"event": "ticket_deferred", "project": proj_dir.name, "id": tid, "mode": mode, "reason": reason})
+        return "deferred"
 
     cfg = load_config(state_dir)
     read_dirs = effective_read_dirs(proj_dir.name, cfg, workspace_root=proj_dir.parent)
@@ -1518,7 +1604,7 @@ def process_ticket(
             prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
             timeout_sec=timeout_sec, resume_cid=resume_cid, model=model,
             agy_bin=agy_bin, status_path=status_path, running_state=running_state,
-            state_dir=state_dir,
+            state_dir=state_dir, allow_unsandboxed_work=allow_unsandboxed_work,
         )
         if resume_cid and not run_res["timed_out"] and run_res["rc"] != 0 and run_res["last_result"] is None:
             mid_snap = _git_status_snapshot(proj_dir)
@@ -1535,7 +1621,7 @@ def process_ticket(
                     prompt=prompt, read_dirs=read_dirs, extra_cmds=extra_cmds,
                     timeout_sec=timeout_sec, resume_cid=None, model=model,
                     agy_bin=agy_bin, status_path=status_path, running_state=running_state,
-                    state_dir=state_dir,
+                    state_dir=state_dir, allow_unsandboxed_work=allow_unsandboxed_work,
                 )
     except OSError as exc:
         msg = f"無法啟動 agy: {exc}"
@@ -1678,7 +1764,11 @@ def recover_orphaned_tickets(root: Path | None = None, state_dir: Path | None = 
                 continue
             if not isinstance(data, dict) or data.get("state") != "running":
                 continue
-            if data.get("daemon_pid") == my_pid:
+            dpid = data.get("daemon_pid")
+            dticks = data.get("daemon_start_ticks")
+            if dpid == my_pid:
+                continue
+            if isinstance(dpid, int) and _pid_alive(dpid) and isinstance(dticks, int) and _proc_start_ticks(dpid) == dticks:
                 continue
             pid = data.get("pid")
             rec_ticks = data.get("proc_start_ticks")
@@ -1722,6 +1812,7 @@ def run_once(
     agy_bin: str | None = None,
     min_malformed_age: float = 5.0,
     min_settle_age: float = 0.0,
+    allow_unsandboxed_work: bool = False,
 ) -> int:
     base = ROOT if root is None else root
     sdir = STATE if state_dir is None else state_dir
@@ -1754,6 +1845,7 @@ def run_once(
                 timeout=timeout, model=model, max_mode=max_mode,
                 max_per_hour=max_per_hour, agy_bin=agy_bin, state_dir=sdir,
                 min_malformed_age=min_malformed_age, min_settle_age=min_settle_age,
+                allow_unsandboxed_work=allow_unsandboxed_work,
             )
             if res is not None:
                 count += 1
@@ -1782,6 +1874,7 @@ def daemon(
     max_per_hour: int = 20,
     agy_bin: str | None = None,
     ui_port: int = DEFAULT_UI_PORT,
+    allow_unsandboxed_work: bool = False,
 ) -> int:
     base = ROOT if root is None else root
     sdir = STATE if state_dir is None else state_dir
@@ -1797,7 +1890,9 @@ def daemon(
     httpd = None
     if ui_port > 0:
         try:
-            httpd, _ = _load_collab_ui().start_server(root=base, state_dir=sdir, port=ui_port)
+            httpd, _ = _load_collab_ui().start_server(
+                root=base, state_dir=sdir, port=ui_port, allow_unsandboxed_work=allow_unsandboxed_work,
+            )
             print(f"gbx collab UI/SSE 已啟動於 http://127.0.0.1:{ui_port}/", flush=True)
         except OSError as exc:
             print(f"gbx collab 警告: 無法啟動本機 UI ({ui_port}): {exc}", file=sys.stderr, flush=True)
@@ -1810,7 +1905,11 @@ def daemon(
 
     old_int = signal.signal(signal.SIGINT, _on_sig)
     old_term = signal.signal(signal.SIGTERM, _on_sig)
-    print(f"gbx collab daemon 啟動（輪詢間隔 {interval:.1f}s，max_mode={max_mode}）。", flush=True)
+    iso = isolation_status(allow_unsandboxed_work=allow_unsandboxed_work)
+    iso_desc = "bwrap-whitelist" if iso["bwrap_active"] else (
+        "unsandboxed-work-allowed" if allow_unsandboxed_work else "no-bwrap (work blocked)"
+    )
+    print(f"gbx collab daemon 啟動（輪詢間隔 {interval:.1f}s，max_mode={max_mode}，isolation={iso_desc}）。", flush=True)
     recovered = recover_orphaned_tickets(root=base, state_dir=sdir)
     if recovered:
         print(f"已復原 {recovered} 張中斷工單。", flush=True)
@@ -1820,7 +1919,7 @@ def daemon(
                 run_once(
                     project_name, root=base, state_dir=sdir, timeout=timeout,
                     model=model, max_mode=max_mode, max_per_hour=max_per_hour, agy_bin=agy_bin,
-                    min_settle_age=1.5,
+                    min_settle_age=1.5, allow_unsandboxed_work=allow_unsandboxed_work,
                 )
             except Exception as exc:
                 print(f"gbx collab 警告: {exc}", file=sys.stderr, flush=True)
@@ -2006,7 +2105,7 @@ def watch_stream(project_name: str | None = None, *, state_dir: Path | None = No
         return 0
 
 
-def render_service_unit(gbx_path: Path | None = None) -> str:
+def render_service_unit(gbx_path: Path | None = None, *, allow_unsandboxed_work: bool = False) -> str:
     exe = gbx_path or (Path.home() / ".local/bin/gbx")
     home = Path.home()
     path_parts = [f"{home}/.local/bin"]
@@ -2018,13 +2117,14 @@ def render_service_unit(gbx_path: Path | None = None) -> str:
     for d in ("/usr/local/bin", "/usr/bin", "/bin"):
         if d not in path_parts:
             path_parts.append(d)
+    extra_flag = " --allow-unsandboxed-work" if allow_unsandboxed_work else ""
     return (
         "[Unit]\n"
         "Description=GBX Collab Watcher (Gemini Web <-> Antigravity)\n"
         "After=default.target\n\n"
         "[Service]\n"
         "Type=simple\n"
-        f"ExecStart={exe} collab daemon\n"
+        f"ExecStart={exe} collab daemon{extra_flag}\n"
         "Restart=on-failure\n"
         "RestartSec=5\n"
         f"Environment=PATH={':'.join(path_parts)}\n\n"
@@ -2061,6 +2161,7 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
         p_run.add_argument("--model")
         p_run.add_argument("--max-mode", choices=VALID_MODES, default="work")
         p_run.add_argument("--max-per-hour", type=int, default=20)
+        p_run.add_argument("--allow-unsandboxed-work", action="store_true", help="無 bwrap 時仍允許執行 work 工單")
         if name == "daemon":
             p_run.add_argument("--interval", type=float, default=3.0)
             p_run.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT, help="本機監控 HTTP+SSE 連接埠 (0 停用)")
@@ -2096,6 +2197,7 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
 
     p_svc = sub.add_parser("service", help="輸出 systemd --user 服務設定")
     p_svc.add_argument("--write", type=Path, help="寫入指定 unit 檔案路徑")
+    p_svc.add_argument("--allow-unsandboxed-work", action="store_true", help="在服務啟動指令加入 --allow-unsandboxed-work")
 
     raw_args = sys.argv[1:] if argv is None else list(argv)
     if raw_args and raw_args[0] == "submit":
@@ -2153,6 +2255,7 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
         processed = run_once(
             args.project, root=base, state_dir=sdir, timeout=args.timeout,
             model=args.model, max_mode=args.max_mode, max_per_hour=args.max_per_hour,
+            allow_unsandboxed_work=args.allow_unsandboxed_work,
         )
         print(f"本次處理工單數: {processed}")
         return 0
@@ -2162,6 +2265,7 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
             args.project, interval=args.interval, root=base, state_dir=sdir,
             timeout=args.timeout, model=args.model, max_mode=args.max_mode,
             max_per_hour=args.max_per_hour, ui_port=args.ui_port,
+            allow_unsandboxed_work=args.allow_unsandboxed_work,
         )
 
     if args.sub == "allow-read":
@@ -2254,7 +2358,7 @@ def cli(argv: list[str] | None = None, *, root: Path | None = None, state_dir: P
         return 0
 
     if args.sub == "service":
-        unit = render_service_unit()
+        unit = render_service_unit(allow_unsandboxed_work=args.allow_unsandboxed_work)
         if args.write:
             args.write.parent.mkdir(parents=True, exist_ok=True)
             args.write.write_text(unit, encoding="utf-8")

@@ -92,6 +92,7 @@ button { font: inherit; color: inherit; }
 
 /* ---------- banners & approvals ---------- */
 .banner { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 6px 12px; color: var(--warn); background: color-mix(in srgb, var(--warn) 9%, transparent); border-bottom: 1px solid var(--line); min-width: 0; }
+.banner-iso { color: var(--err); background: color-mix(in srgb, var(--err) 11%, transparent); border-bottom-color: color-mix(in srgb, var(--err) 35%, var(--line)); }
 .banner button { flex: none; background: none; border: 1px solid currentColor; border-radius: 4px; font-size: 11px; padding: 2px 7px; cursor: pointer; }
 .banner-auth { flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 12px; }
 .auth-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -108,6 +109,8 @@ button { font: inherit; color: inherit; }
 .apr-meta { display: flex; justify-content: space-between; gap: 6px; font-size: 10.5px; color: var(--faint); }
 .apr-target { font-size: 11.5px; color: var(--text); overflow-wrap: anywhere; margin: 2px 0; }
 .apr-reason { font-size: 11px; color: var(--dim); margin-bottom: 6px; }
+.apr-note { font-size: 10.5px; color: var(--accent); margin-bottom: 5px; }
+.apr-warn { font-size: 11px; color: var(--err); background: color-mix(in srgb, var(--err) 12%, transparent); border: 1px solid color-mix(in srgb, var(--err) 35%, transparent); border-radius: 5px; padding: 3px 7px; margin-bottom: 6px; overflow-wrap: anywhere; }
 .apr-actions { display: flex; flex-wrap: wrap; gap: 5px; }
 .btn-xs { border-radius: 4px; font-size: 11px; padding: 2px 8px; cursor: pointer; border: 1px solid var(--line); background: var(--raise2); color: var(--text); }
 .btn-xs:hover { border-color: var(--faint); }

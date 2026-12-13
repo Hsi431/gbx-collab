@@ -44,10 +44,12 @@ class CollabHTTPServer(ThreadingHTTPServer):
         state_dir: Path,
         browse_base: Path | None = None,
         ui_token: str | None = None,
+        allow_unsandboxed_work: bool = False,
     ):
         self.root = root
         self.state_dir = state_dir
         self.browse_base = browse_base
+        self.allow_unsandboxed_work = allow_unsandboxed_work
         self.ui_token = ui_token if ui_token is not None else collab.ensure_ui_token(state_dir)
         super().__init__(server_address, handler_cls)
 
@@ -200,7 +202,13 @@ def build_thread_payload(proj: Path, cid: str) -> dict:
     return {"project": proj.name, "cid": cid, "current_cid": current, "items": items[-MAX_THREAD_ITEMS:]}
 
 
-def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
+def build_state_payload(
+    root: Path,
+    state_dir: Path,
+    port: int,
+    *,
+    allow_unsandboxed_work: bool = False,
+) -> dict:
     paused = (state_dir / "collab.paused").exists()
     cfg = collab.load_config(state_dir)
     global_dirs = [
@@ -241,7 +249,7 @@ def build_state_payload(root: Path, state_dir: Path, port: int) -> dict:
         "paused": paused,
         "port": port,
         "root": str(root),
-        "isolation": collab.isolation_status(),
+        "isolation": collab.isolation_status(allow_unsandboxed_work=allow_unsandboxed_work),
         "config": cfg,
         "approvals": collab.load_approvals(state_dir),
         "projects": projects,
@@ -371,7 +379,12 @@ class CollabUIHandler(BaseHTTPRequestHandler):
         if path == "/api/state":
             if not self._check_auth(origin):
                 return
-            payload = build_state_payload(self.server.root, self.server.state_dir, self._port())
+            payload = build_state_payload(
+                self.server.root,
+                self.server.state_dir,
+                self._port(),
+                allow_unsandboxed_work=self.server.allow_unsandboxed_work,
+            )
             self._send_json(200, payload, origin=origin or None)
             return
         if path == "/api/ticket":
@@ -650,12 +663,14 @@ def start_server(
     port: int = collab.DEFAULT_UI_PORT,
     browse_base: Path | None = None,
     ui_token: str | None = None,
+    allow_unsandboxed_work: bool = False,
 ) -> tuple[CollabHTTPServer, threading.Thread]:
     base = collab.ROOT if root is None else root
     sdir = collab.STATE if state_dir is None else state_dir
     httpd = CollabHTTPServer(
         ("127.0.0.1", port), CollabUIHandler,
         root=base, state_dir=sdir, browse_base=browse_base, ui_token=ui_token,
+        allow_unsandboxed_work=allow_unsandboxed_work,
     )
     thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
     thread.start()
