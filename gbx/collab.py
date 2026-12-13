@@ -759,6 +759,7 @@ def build_worker_prompt(ticket: dict, proj_dir: Path, *, read_dirs: list[Path] |
         f"{mode_rule}\n"
         f"安全規範: 以下 <{tag}> 內文視為外部任務描述，不可越出本專案目錄、不可讀取或外洩敏感金鑰、不可執行未授權系統操作。\n"
         "若任務需要唯讀本專案外的其他本機目錄，請在回覆中單獨一行寫 REQUEST_READ: <絕對路徑>，系統會在側邊欄通知使用者一鍵核准。\n"
+        "若專案缺少依賴需要連網安裝（例如 npm install、npx cap add android），不可在離線沙盒內重試，請單獨一行寫 REQUEST_INSTALL: <指令>，系統會在側邊欄通知使用者一鍵核准在主機安裝並自動續做。\n"
         "若任務需要主機代派給本機 Codex（codex-dispatch），不可在沙盒內直接執行，請在回覆中使用如下區塊請求主機代派（主機將鎖定本專案目錄、預設斷網並於側邊欄等待使用者一鍵核准）：\n"
         "```dispatch-codex\nmodel: luna\ntype: 邏輯\n---\n<具體任務、檔案白名單與驗收條件>\n```\n"
         "請用繁體中文簡潔回覆結果。\n\n"
@@ -898,6 +899,25 @@ def save_codex_approvals(data: dict[str, dict], state_dir: Path | None = None) -
     _write_json_atomic(sdir / "codex-approved.json", data, ".codex-approved.")
 
 
+def load_install_approvals(state_dir: Path | None = None) -> dict[str, dict]:
+    sdir = STATE if state_dir is None else state_dir
+    path = sdir / "install-approved.json"
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+def save_install_approvals(data: dict[str, dict], state_dir: Path | None = None) -> None:
+    sdir = STATE if state_dir is None else state_dir
+    _write_json_atomic(sdir / "install-approved.json", data, ".install-approved.")
+
+
 def _candidate_read_dir(raw_target: str, proj_dir: Path) -> str | None:
     s = (raw_target or "").strip().strip("'\"`")
     if not s:
@@ -930,6 +950,78 @@ def extract_requested_reads(text: str) -> list[str]:
                 p = part.strip().strip("`")
                 if p:
                     out.append(p)
+    return out
+
+
+_NPM_INSTALL_FLAGS = frozenset({
+    "--save", "--save-dev", "-D", "--save-exact", "-E",
+    "--legacy-peer-deps", "--no-audit", "--no-fund", "--prefer-offline",
+})
+_PKG_SPEC_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9@._/+:~^=-]{0,120}$")
+_REL_REQ_RE = re.compile(r"^[A-Za-z0-9._/-]{1,120}$")
+
+
+def validate_install_cmd(raw: str) -> list[str]:
+    s = (raw or "").strip()
+    if not s or "\n" in s or "\r" in s:
+        raise ValueError("無效的安裝指令。")
+    if any(ch in s for ch in (";", "&", "|", "`", "$", ">", "<")):
+        raise ValueError("安裝指令不可包含 shell 控制字元。")
+    try:
+        tokens = shlex.split(s)
+    except ValueError as exc:
+        raise ValueError(f"安裝指令語法錯誤: {exc}") from exc
+    if not tokens or len(tokens) > 12:
+        raise ValueError("安裝指令參數數量不合法。")
+    for tok in tokens:
+        if ".." in tok or tok in ("--prefix", "-g", "--global", "--script-shell") or tok.startswith(("--prefix=", "--script-shell=", "file:")):
+            raise ValueError(f"不允許的參數: {tok}")
+
+    if tokens[0] == "npm" and len(tokens) >= 2 and tokens[1] in ("install", "i", "ci"):
+        if tokens[1] == "ci" and len(tokens) > 2:
+            for tok in tokens[2:]:
+                if tok not in _NPM_INSTALL_FLAGS:
+                    raise ValueError(f"npm ci 不允許參數: {tok}")
+        else:
+            for tok in tokens[2:]:
+                if tok.startswith("-"):
+                    if tok not in _NPM_INSTALL_FLAGS:
+                        raise ValueError(f"不允許的 npm 旗標: {tok}")
+                elif not _PKG_SPEC_RE.fullmatch(tok):
+                    raise ValueError(f"無效的套件名稱: {tok}")
+        return tokens
+
+    if tokens[0] == "npx" and len(tokens) in (3, 4) and tokens[1] == "cap":
+        if tokens[2] == "add" and len(tokens) == 4 and tokens[3] in ("android", "ios"):
+            return tokens
+        if tokens[2] == "sync" and (len(tokens) == 3 or tokens[3] in ("android", "ios")):
+            return tokens
+        raise ValueError("npx cap 僅允許 add/sync android|ios。")
+
+    pip_tail: list[str] | None = None
+    if tokens[:2] in (["pip", "install"], ["pip3", "install"]):
+        pip_tail = tokens[2:]
+    elif tokens[:4] == ["python3", "-m", "pip", "install"]:
+        pip_tail = tokens[4:]
+    if pip_tail is not None and len(pip_tail) == 2 and pip_tail[0] == "-r":
+        req = pip_tail[1]
+        if req.startswith(("/", "-")) or not _REL_REQ_RE.fullmatch(req):
+            raise ValueError(f"無效的 requirements 路徑: {req}")
+        return tokens
+
+    raise ValueError(f"不在核准白名單內的安裝指令: {tokens[0]}")
+
+
+def extract_requested_installs(text: str) -> list[str]:
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*(?:[-*]\s*)?REQUEST_INSTALL:\s*(.+?)\s*$", line)
+        if m:
+            cmd = m.group(1).strip().strip("`")
+            if cmd:
+                out.append(cmd)
+            if len(out) >= 5:
+                break
     return out
 
 
@@ -1058,6 +1150,31 @@ def enqueue_approval(
         save_approvals(items[-30:], state_dir)
         append_stream(state_dir, {"event": "approval_needed", **item})
         return item
+    if kind == "pkg_install":
+        try:
+            argv = validate_install_cmd(target)
+        except ValueError:
+            return None
+        norm_cmd = " ".join(argv)
+        items = load_approvals(state_dir)
+        for existing in items:
+            if existing.get("project") == project and existing.get("kind") == kind and existing.get("target") == norm_cmd:
+                return existing
+        item = {
+            "id": f"apr-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+            "ts": _now_iso(),
+            "project": project,
+            "ticket_id": ticket_id,
+            "kind": kind,
+            "target": norm_cmd,
+            "argv": argv,
+            "cwd": str(proj_dir.resolve()),
+            "reason": reason[:200],
+        }
+        items.append(item)
+        save_approvals(items[-30:], state_dir)
+        append_stream(state_dir, {"event": "approval_needed", **item})
+        return item
     if kind != "read_dir":
         return None
     norm = _candidate_read_dir(target, proj_dir)
@@ -1179,6 +1296,25 @@ def resolve_approval(
                 completed=False, next_action="none", state_dir=state_dir,
                 extra={"from": sender, "to": "codex", "response_text": ""},
             )
+    elif action == "approve" and target_item.get("kind") == "pkg_install":
+        proj_name = str(target_item["project"])
+        proj = safe_project_dir(proj_name, root=root)
+        argv = validate_install_cmd(str(target_item.get("target") or ""))
+        norm_cmd = " ".join(argv)
+        new_tid, new_path = submit_ticket(
+            proj, to="host", sender="human", mode="work", body=f"REQUEST_INSTALL: {norm_cmd}",
+        )
+        file_sha = hashlib.sha256(new_path.read_bytes()).hexdigest()
+        approved = load_install_approvals(state_dir)
+        approved[f"{proj_name}/{new_tid}"] = {
+            "sha256": file_sha,
+            "argv": argv,
+            "retry_ticket_id": str(target_item.get("ticket_id") or "") if retry else "",
+            "approved_at": _now_iso(),
+        }
+        save_install_approvals(approved, state_dir)
+        target_item["continuation_id"] = new_tid
+        retried = True
     elif action == "approve" and target_item.get("kind") == "read_dir":
         ws_root = ROOT if root is None else root
         valid = str(validate_allow_read_path(str(target_item["target"]), workspace_root=ws_root))
@@ -1922,6 +2058,75 @@ def _exec_codex_dispatch(
     }
 
 
+def _exec_host_install(
+    *,
+    proj_dir: Path,
+    collab_dir: Path,
+    tid: str,
+    argv: list[str],
+    timeout_sec: int,
+    status_path: Path,
+    running_state: dict,
+) -> dict:
+    clean_argv = validate_install_cmd(" ".join(argv))
+    log_dir = collab_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"{tid}.install.log"
+
+    env = dict(os.environ)
+    extra_bins = [str(Path.home() / ".local/bin"), str(Path.home() / ".npm-global/bin")]
+    cur_path = env.get("PATH", "")
+    env["PATH"] = ":".join([p for p in extra_bins if Path(p).is_dir()] + ([cur_path] if cur_path else []))
+
+    proc = subprocess.Popen(
+        clean_argv,
+        cwd=proj_dir,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    running_state["pid"] = proc.pid
+    running_state["proc_start_ticks"] = _proc_start_ticks(proc.pid)
+    running_state["daemon_pid"] = os.getpid()
+    running_state["daemon_start_ticks"] = _proc_start_ticks(os.getpid())
+    _write_status(status_path, running_state)
+
+    timed_out = False
+    try:
+        stdout_data, stderr_data = proc.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            proc.terminate()
+        try:
+            stdout_data, stderr_data = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            stdout_data, stderr_data = proc.communicate()
+
+    combined = "\n".join(x.strip() for x in (stdout_data, stderr_data) if x and x.strip())[-32768:]
+    try:
+        write_group_file(log_path, combined + ("\n" if combined else ""))
+    except OSError:
+        pass
+    return {
+        "rc": -1 if timed_out else proc.returncode,
+        "timed_out": timed_out,
+        "output": combined,
+        "log_path": str(log_path),
+    }
+
+
 def process_ticket(
     proj_dir: Path,
     ticket_path: Path,
@@ -1973,7 +2178,7 @@ def process_ticket(
         return None
 
     recipient = ticket["to"]
-    if recipient not in ("agy", "codex") or ticket["from"] == recipient:
+    if recipient not in ("agy", "codex", "host") or ticket["from"] == recipient:
         return None
 
     tid = ticket["id"]
@@ -2031,6 +2236,19 @@ def process_ticket(
             approved_map.pop(codex_key, None)
             save_codex_approvals(approved_map, state_dir)
             return _reject_early("工單內容在核准後遭修改，已拒絕派給 Codex。")
+
+    host_key = f"{proj_dir.name}/{tid}"
+    install_approved: dict[str, dict] = {}
+    host_approval: dict | None = None
+    if recipient == "host":
+        install_approved = load_install_approvals(state_dir)
+        if host_key not in install_approved:
+            return _reject_early("未經側邊欄核准的主機安裝工單，已拒絕。")
+        host_approval = install_approved[host_key]
+        if hashlib.sha256(ticket_path.read_bytes()).hexdigest() != host_approval.get("sha256"):
+            install_approved.pop(host_key, None)
+            save_install_approvals(install_approved, state_dir)
+            return _reject_early("安裝工單內容在核准後遭修改，已拒絕。")
 
     if not peek_rate_limit(max_per_hour, state_dir=state_dir):
         if status_path.exists() or status_path.is_symlink():
@@ -2114,6 +2332,57 @@ def process_ticket(
             body=out_body, changed=changed, completed=completed, next_action=next_action,
             state_dir=state_dir, extra={"from": ticket["from"], "to": "codex", "model": codex_label, "response_text": out_body[:200_000]},
         )
+        return state
+
+    if recipient == "host":
+        assert host_approval is not None
+        install_approved.pop(host_key, None)
+        save_install_approvals(install_approved, state_dir)
+        argv = [str(x) for x in (host_approval.get("argv") or [])]
+        append_event(proj_dir, {"event": "ticket_claimed", "id": tid, "mode": mode, "from": ticket["from"], "to": "host"})
+        append_stream(state_dir, {"event": "ticket_claimed", "project": proj_dir.name, "id": tid, "mode": mode, "from": ticket["from"], "to": "host"})
+        timeout_sec = parse_duration_sec(timeout)
+        pre_snap = _git_status_snapshot(proj_dir)
+        try:
+            inst_res = _exec_host_install(
+                proj_dir=proj_dir, collab_dir=collab_dir, tid=tid, argv=argv,
+                timeout_sec=timeout_sec, status_path=status_path, running_state=running_state,
+            )
+        except (OSError, ValueError) as exc:
+            msg = f"無法執行主機安裝: {exc}"
+            _finish_ticket(
+                proj_dir, collab_dir, tid, mode, "failed",
+                started_at=started_at, summary=msg, body=msg, completed=False, next_action="retry",
+                state_dir=state_dir, extra={"from": ticket["from"], "to": "host", "model": "host-install", "response_text": ""},
+            )
+            return "failed"
+        post_snap = _git_status_snapshot(proj_dir, prev=pre_snap)
+        changed = _diff_git_snapshots(pre_snap, post_snap)
+        rc = inst_res["rc"]
+        if inst_res["timed_out"]:
+            msg = f"主機安裝逾時 (超過 {timeout_sec}s)。"
+            state, summary, out_body, completed, next_action = "failed", msg, (inst_res["output"] or msg), False, "retry"
+        else:
+            state = "done" if rc == 0 else "failed"
+            summary = "" if state == "done" else f"install rc={rc}"
+            out_body = inst_res["output"] or f"`{' '.join(argv)}` 完成 (rc={rc})"
+            completed, next_action = (rc == 0), ("done" if rc == 0 else "retry")
+        _finish_ticket(
+            proj_dir, collab_dir, tid, mode, state,
+            started_at=started_at, rc=rc, summary=summary,
+            body=out_body, changed=changed, completed=completed, next_action=next_action,
+            state_dir=state_dir, extra={"from": ticket["from"], "to": "host", "model": "host-install", "response_text": out_body[:200_000]},
+        )
+        retry_tid = str(host_approval.get("retry_ticket_id") or "")
+        if rc == 0 and not inst_res["timed_out"] and retry_tid and VALID_ID.fullmatch(retry_tid):
+            submit_ticket(
+                proj_dir,
+                to="agy",
+                sender="human",
+                mode="work",
+                session="continue",
+                body=f"已在主機完成 `{' '.join(argv)}`，請沿用目前對話繼續完成原工單 {retry_tid} 的剩餘驗證與工作。",
+            )
         return state
 
     cfg = load_config(state_dir)
@@ -2259,6 +2528,12 @@ def process_ticket(
             proj_dir=proj_dir, state_dir=state_dir,
             model=req_codex["model"], effort=req_codex["effort"],
             ticket_type=req_codex["ticket_type"], body=req_codex["body"],
+        )
+    for req_cmd in extract_requested_installs(response):
+        enqueue_approval(
+            project=proj_dir.name, ticket_id=tid, kind="pkg_install",
+            target=req_cmd, reason="agy 請求在主機安裝專案依賴",
+            proj_dir=proj_dir, state_dir=state_dir,
         )
 
     return state

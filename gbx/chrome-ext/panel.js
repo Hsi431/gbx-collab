@@ -103,7 +103,7 @@
   const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
   const shortCid = (c) => (c ? c.slice(0, 8) : "");
   const toggleSet = (set, k) => (set.has(k) ? set.delete(k) : set.add(k));
-  const who = (a) => ({ human: "你", gemini: "Gemini", agy: "agy", codex: "Codex" }[a] || a || "-");
+  const who = (a) => ({ human: "你", gemini: "Gemini", agy: "agy", codex: "Codex", host: "主機安裝" }[a] || a || "-");
   const pad = (n) => String(n).padStart(2, "0");
 
   function fmtDur(sec) {
@@ -174,10 +174,16 @@
     if (typeof chrome === "undefined" || !chrome.notifications || !chrome.notifications.create) return;
     const iconUrl = (chrome.runtime && chrome.runtime.getURL) ? chrome.runtime.getURL("icon128.png") : "icon128.png";
     const isCodex = item.kind === "codex_dispatch";
+    const isPkg = item.kind === "pkg_install";
+    const title = isCodex
+      ? `請求派工給 Codex（${item.project}）`
+      : isPkg
+        ? `AGY 請求安裝依賴（${item.project}）`
+        : `AGY 請求唯讀權限（${item.project}）`;
     chrome.notifications.create(`apr-${item.id}`, {
       type: "basic",
       iconUrl,
-      title: isCodex ? `請求派工給 Codex（${item.project}）` : `AGY 請求唯讀權限（${item.project}）`,
+      title,
       message: isCodex
         ? `${item.model || "luna"} · ${item.target}\n${item.reason || "請在側邊欄核准或拒絕"}`
         : `${item.target}\n${item.reason || "請在側邊欄核准或拒絕"}`,
@@ -211,14 +217,17 @@
     list.textContent = "";
     for (const item of items) {
       const isCodex = item.kind === "codex_dispatch";
+      const isPkg = item.kind === "pkg_install";
       const row = h("div", "apr-item");
       const meta = h("div", "apr-meta mono");
       meta.append(h("span", null, item.project || "-"), h("span", null, item.ticket_id || "-"));
       const targetText = isCodex
         ? `Codex (${item.model || "luna"}${item.effort ? " · " + item.effort : ""} · ${item.ticket_type || "邏輯"}) → ${item.target || ""}`
-        : (item.target || "");
+        : isPkg
+          ? `主機安裝：${item.target || ""}`
+          : (item.target || "");
       const target = h("div", "apr-target mono", targetText);
-      const reason = h("div", "apr-reason", item.reason || (isCodex ? "請求主機代派給 Codex" : "請求唯讀外部目錄"));
+      const reason = h("div", "apr-reason", item.reason || (isCodex ? "請求主機代派給 Codex" : isPkg ? "請求在主機安裝專案依賴" : "請求唯讀外部目錄"));
       row.append(meta, target, reason);
       if (isCodex && item.body) {
         const snippet = String(item.body).trim();
@@ -240,6 +249,17 @@
         bDeny.type = "button";
         bDeny.onclick = () => handleApproval(item.id, "deny", false);
         actions.append(bGo, bDeny);
+      } else if (isPkg) {
+        const bRetry = h("button", "btn-xs btn-amber", "安裝並續做");
+        bRetry.type = "button";
+        bRetry.onclick = () => handleApproval(item.id, "approve", true);
+        const bAllow = h("button", "btn-xs btn-primary", "僅安裝");
+        bAllow.type = "button";
+        bAllow.onclick = () => handleApproval(item.id, "approve", false);
+        const bDeny = h("button", "btn-xs btn-danger-ghost", "拒絕");
+        bDeny.type = "button";
+        bDeny.onclick = () => handleApproval(item.id, "deny", false);
+        actions.append(bRetry, bAllow, bDeny);
       } else {
         const bRetry = h("button", "btn-xs btn-amber", "開放並續做");
         bRetry.type = "button";
@@ -266,6 +286,8 @@
       if (action === "approve") {
         if (res && res.approval && res.approval.kind === "codex_dispatch") {
           toast(`已核准派給 Codex：${res.continuation_id || ""}`);
+        } else if (res && res.approval && res.approval.kind === "pkg_install") {
+          toast(`已核准主機安裝：${res.continuation_id || ""}`);
         } else if (res && res.continuation_id) {
           toast(`已開放並建立續做工單：${res.continuation_id}`);
         } else {
@@ -644,7 +666,7 @@
         ? "思考 / 撰寫回覆中"
         : last
           ? `${verbOf(last)} ${relPath(last.target) || last.tool_name || ""}`
-          : (item.to === "codex" ? "Codex 執行中…" : "啟動 agy…");
+          : (item.to === "host" ? "主機安裝依賴中…" : (item.to === "codex" ? "Codex 執行中…" : "啟動 agy…"));
       turn.append(liveRow(item, cur, true));
       return turn;
     }
