@@ -1158,6 +1158,51 @@ class TestCollab(unittest.TestCase):
         self.assertEqual(st_tamper["state"], "rejected")
         self.assertIn("修改", st_tamper["summary"])
 
+        # 6. Auto-route to: agy with a codex_models model (e.g. astra + effort: medium) to codex approval gate
+        codex_rec.unlink(missing_ok=True)
+        self.record_file.unlink(missing_ok=True)
+        self._write_ticket(
+            "route-codex-model.md",
+            "---\nfrom: gemini\nto: agy\nmode: review\nmodel: astra\neffort: medium\n---\n掃描 P1-02\n",
+        )
+        with patch.dict(os.environ, {"FAKE_CODEX_REC": str(codex_rec), "FAKE_AGY_RECORD": str(self.record_file)}):
+            collab.run_once(
+                self.proj.name,
+                root=self.root,
+                state_dir=self.state,
+                agy_bin=str(self.fake_agy),
+                codex_dispatch_bin=str(fake_codex),
+            )
+        self.assertFalse(codex_rec.exists())
+        self.assertFalse(self.record_file.exists())
+        st_route = json.loads((self.proj / ".collab" / "status" / "route-codex-model.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_route["state"], "awaiting_approval")
+        self.assertEqual(st_route["to"], "codex")
+        apr_route = collab.load_approvals(self.state)[0]
+        self.assertEqual(apr_route["kind"], "codex_dispatch")
+        self.assertEqual(apr_route["model"], "astra")
+        self.assertEqual(apr_route["effort"], "medium")
+
+        collab.resolve_approval(apr_route["id"], action="approve", root=self.root, state_dir=self.state)
+        with patch.dict(os.environ, {"FAKE_CODEX_REC": str(codex_rec), "FAKE_AGY_RECORD": str(self.record_file)}):
+            collab.run_once(
+                self.proj.name,
+                root=self.root,
+                state_dir=self.state,
+                agy_bin=str(self.fake_agy),
+                codex_dispatch_bin=str(fake_codex),
+            )
+        self.assertFalse(self.record_file.exists())
+        self.assertTrue(codex_rec.exists())
+        rec_route = json.loads(codex_rec.read_text(encoding="utf-8"))
+        self.assertIn("-m", rec_route["argv"])
+        self.assertEqual(rec_route["argv"][rec_route["argv"].index("-m") + 1], "astra")
+        self.assertIn("-e", rec_route["argv"])
+        self.assertEqual(rec_route["argv"][rec_route["argv"].index("-e") + 1], "medium")
+        st_route_done = json.loads((self.proj / ".collab" / "status" / "route-codex-model.json").read_text(encoding="utf-8"))
+        self.assertEqual(st_route_done["state"], "done")
+        self.assertEqual(st_route_done["model"], "codex/astra")
+
     def test_agy_model_selection_discovery_and_reporting(self):
         # 1. parse_agy_models extracts model IDs and default marker, ignoring log/header noise
         models, default_m = collab.parse_agy_models(

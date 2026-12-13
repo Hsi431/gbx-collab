@@ -468,7 +468,7 @@ def write_project_runtime(
         "last_model": last_model or str(prev.get("last_model") or ""),
         "agy_models": merged_models,
         "codex_models": list(VALID_CODEX_MODELS),
-        "usage_hint": "在 .collab/requests/<id>.md 的 frontmatter 加入 model: <模型名稱> 即可指定 agy 或 codex 模型；留空則使用預設模型。",
+        "usage_hint": "在 .collab/requests/<id>.md 的 frontmatter 寫 to: agy 搭配 agy_models（留空則用 default_model），或寫 to: codex 搭配 codex_models（皆可選填 effort: low|medium|high|xhigh）；若 to: agy 但 model 屬於 codex_models 也會自動轉派給 codex，並一律進側邊欄待使用者一鍵核准後才執行。",
     }
     write_group_file(rt_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
@@ -2251,6 +2251,8 @@ def process_ticket(
         return None
 
     recipient = ticket["to"]
+    if recipient == "agy" and str(ticket.get("model") or "").strip().lower() in VALID_CODEX_MODELS:
+        recipient = "codex"
     if recipient not in ("agy", "codex", "host") or ticket["from"] == recipient:
         return None
 
